@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — X Bulk Clean
 
-> Last Updated: 2026-11-24
+> Last Updated: 2026-11-29
 
 ## Store Listing
 
@@ -33,27 +33,28 @@ Unlike blind mass-deleters, X Bulk Clean lets you run a read-only scan first and
 
 BUILT-IN SAFETY & BACKUPS
 • Never-Unfollow Whitelist — Protect important accounts with one click so they are always skipped during unfollow
-• Automatic CSV Backups — Download a local CSV copy of your selected tweets, likes, reposts, or following list before deletion
+• Automatic CSV Backups — Download a local CSV copy of your selected tweets, replies, reposts, media, likes, or following list before deletion
 • Safe & Fast Speed Modes — Built-in pacing and Rate Limit Guard help avoid temporary X limits
 • Pause, Resume & Retry — Pause or stop any job at any time, track live ETA, and retry failed items with one click
 • Persistent Job History — Review past cleanups per account and export CSV reports anytime
 
 DESIGNED TO STAY OUT OF YOUR WAY
-• Opens directly in Chrome's Side Panel alongside X
+• Opens directly in Chrome's Side Panel alongside X and stays persistent as you switch tabs
+• Full multi-language support — works in any X display language (no need to switch X to English)
 • Light, Dark, and System themes
 • Optional Performance Mode hides photos and pauses videos during scans to keep Chrome fast
 
 HOW TO USE
 1. Sign in to x.com (or twitter.com) in Chrome.
 2. Click the X Bulk Clean icon in your toolbar to open the Side Panel.
-3. Pick a tab (Tweets, Replies, Likes, Reposts, or Following) and click Scan.
+3. Pick a tab (Tweets, Replies, Reposts, Media, Likes, or Following) and click Scan.
 4. Filter and select the items you want to remove, keep CSV backup checked, and confirm.
 
 PRIVACY & OPEN SOURCE
 X Bulk Clean collects zero user data and makes zero requests to third-party servers. Everything runs locally in your browser.
 Source code & issue tracker: https://github.com/agmmnn/x-bulk-clean
 
-Note: Deleting tweets, likes, reposts, or unfollowing accounts on X is permanent and cannot be undone by the extension. Exporting a CSV backup before running large cleanups is strongly recommended.
+Note: Deleting tweets, replies, media, likes, reposts, or unfollowing accounts on X is permanent and cannot be undone by the extension. Exporting a CSV backup before running large cleanups is strongly recommended.
 
 **Category**
 Productivity
