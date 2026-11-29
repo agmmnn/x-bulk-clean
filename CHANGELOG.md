@@ -2,6 +2,15 @@
 
 All notable changes are documented here. Releases before `1.4.0` are not reconstructed in detail.
 
+## [1.6.1] - 2026-11-29 ✨
+
+### Fixed 🐛
+
+- 🔄 Fixed a navigation race condition where refreshing the X tab could wipe out an active scan/cleanup worker and falsely report "X tab was closed or navigated away".
+- 🖼️ Fixed photo deletion in Media tab across all narrow/Side-Panel viewports: expands X's collapsed lightbox sidebar (`700–999px`) and falls back to `More → View post` SPA navigation on ultra-narrow viewports (`< 700px`) before deleting.
+- ⏱️ Prevented scans from finishing early with 0 posts/replies while X's timeline is still loading, and added a `/status/` URL fallback for author detection.
+- 📌 Kept the Side Panel persistent across tab switches (window-scoped instead of resetting per tab) so ongoing scans and cleanups remain visible while you browse other tabs.
+
 ## [1.6.0] - 2026-11-27 ✨
 
 ### Added 🚀

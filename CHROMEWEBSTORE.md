@@ -142,6 +142,7 @@ X Bulk Clean Contributors
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 1.6.1 | 2026-11-29 | Fixed tab-load navigation race ("tab closed" false alert), all-viewport Media photo deletion, premature 0-result scans while X is still loading, and kept the Side Panel persistent across tab switches. | Released |
 | 1.6.0 | 2026-11-27 | Added dedicated Media tab (Photos & Videos with visual thumbnails), full language-independent X support, reliable account detection with auto-retry and Check again button, `/reposts` & `/i/history/likes` support, and Following scan & UI fixes. | Released |
 | 1.5.2 | 2026-11-24 | Added Side Panel notice when X display language is not set to English (with quick link to X language settings) and documented the requirement in README. | Released |
 | 1.5.1 | 2026-11-24 | Minor Side Panel UI polish (compact Settings header & mascot sizing) and fixed Dark Mode mascot transparency. | Released |

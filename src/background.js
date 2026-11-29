@@ -5,19 +5,15 @@ const X_URL = /^https:\/\/(x\.com|twitter\.com)\//;
 
 function configurePanelBehavior() {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  chrome.sidePanel.setOptions({ path: 'sidepanel/sidepanel.html', enabled: true }).catch(() => {});
 }
 
 configurePanelBehavior();
 chrome.runtime.onInstalled.addListener(configurePanelBehavior);
 chrome.runtime.onStartup.addListener(configurePanelBehavior);
 
-async function updateSidePanel(tabId, url) {
+async function clearSessionIfLeftX(tabId, url) {
   try {
-    await chrome.sidePanel.setOptions({
-      tabId,
-      path: 'sidepanel/sidepanel.html',
-      enabled: true
-    });
     if (!X_URL.test(url || '')) {
       const stored = await chrome.storage.local.get(['activePreviewSession']);
       if (stored.activePreviewSession?.tabId === tabId) await chrome.storage.local.remove(['activePreviewSession']);
@@ -26,14 +22,7 @@ async function updateSidePanel(tabId, url) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (info.url || info.status === 'complete') updateSidePanel(tabId, tab.url);
-});
-
-chrome.tabs.onActivated.addListener(async ({ tabId }) => {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    await updateSidePanel(tabId, tab.url);
-  } catch (_) {}
+  if (info.url || info.status === 'complete') clearSessionIfLeftX(tabId, tab.url);
 });
 
 chrome.tabs.onRemoved.addListener(async tabId => {

@@ -259,17 +259,49 @@ async function findActiveXTab() {
   return pickBest(all);
 }
 
+async function waitForPrimaryColumn(tabId, timeoutMs = 7000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => document.readyState === 'complete' && !!document.querySelector('[data-testid="primaryColumn"]')
+      });
+      if (res?.[0]?.result) return true;
+    } catch (_) {}
+    await new Promise(r => setTimeout(r, 350));
+  }
+  return false;
+}
+
 function waitForTabLoad(tabId, timeoutMs = 15000) {
   return new Promise(resolve => {
     let done = false;
-    const finish = () => {
+    let sawLoading = false;
+    const finish = async () => {
       if (done) return;
       done = true;
       chrome.tabs.onUpdated.removeListener(listener);
       clearTimeout(timer);
-      setTimeout(resolve, 1200);
+      clearTimeout(fallbackTimer);
+      await waitForPrimaryColumn(tabId, 6000);
+      setTimeout(resolve, 600);
     };
-    const listener = (id, info) => { if (id === tabId && info.status === 'complete') finish(); };
+    const listener = (id, info) => {
+      if (id !== tabId) return;
+      if (info.status === 'loading') sawLoading = true;
+      else if (info.status === 'complete' && sawLoading) finish();
+    };
+    // Fallback if Chrome completes navigation before emitting a loading event (e.g. SPA or cached)
+    const fallbackTimer = setTimeout(async () => {
+      if (done || sawLoading) return;
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (t?.status === 'complete') finish();
+      } catch (_) {
+        finish();
+      }
+    }, 1800);
     const timer = setTimeout(finish, timeoutMs);
     chrome.tabs.onUpdated.addListener(listener);
   });
@@ -284,7 +316,7 @@ async function detectAccount(tab) {
         const parseCount = (raw) => {
           const s = (raw || '').trim().replace(/\u00a0/g, ' ');
           if (!s) return null;
-          const m = s.match(/(\d+(?:[.,]\d+)*)\s*(K|M|B|Mn|Mr|mil|Mio|Tsd|万|億|천|만)?/i);
+          const m = s.match(/(\d+(?:[.,]\d+)*)\s*(mil|Mio|Tsd|Mn|Mr|K|M|B|万|億|천|만)?/i);
           if (!m) return null;
           let numStr = m[1];
           const unit = (m[2] || '').toLowerCase();
@@ -640,7 +672,17 @@ async function ensurePreviewPage(type, scopeOverride = null) {
     ? (activeTab.url || '').replace(/#.*$/, '').replace(/\/$/, '')
     : (activeTab.url || '').replace(/[?#].*$/, '').replace(/\/$/, '');
   const alreadyOnLikes = type === 'likes' && /\/(i\/history\/likes|[^/]+\/likes)$/i.test(current);
-  if (current.toLowerCase() !== target.toLowerCase() && !alreadyOnLikes) {
+  let alreadyOnMediaPhotos = false;
+  if (type === 'media' && mScope !== 'video' && new RegExp(`/${activeAccount.username}/media(\\?filter=photo)?$`, 'i').test(current)) {
+    try {
+      const hasTiles = await chrome.scripting.executeScript({
+        target: { tabId: activeTab.id },
+        func: () => !!(document.querySelector('[data-testid="primaryColumn"] li a[href*="/status/"], [data-testid="primaryColumn"] a[href*="/photo/"]'))
+      });
+      alreadyOnMediaPhotos = !!hasTiles?.[0]?.result;
+    } catch (_) {}
+  }
+  if (current.toLowerCase() !== target.toLowerCase() && !alreadyOnLikes && !alreadyOnMediaPhotos) {
     const loaded = waitForTabLoad(activeTab.id);
     await chrome.tabs.update(activeTab.id, { url: target, active: true });
     await loaded;
@@ -669,7 +711,7 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   const parseCountText = (raw) => {
     const s = (raw || '').trim().replace(/\u00a0/g, ' ');
     if (!s) return 0;
-    const m = s.match(/(\d+(?:[.,]\d+)*)\s*(K|M|B|Mn|Mr|mil|Mio|Tsd|万|億|천|만)?/i);
+    const m = s.match(/(\d+(?:[.,]\d+)*)\s*(mil|Mio|Tsd|Mn|Mr|K|M|B|万|億|천|만)?/i);
     if (!m) return 0;
     let numStr = m[1];
     const unit = (m[2] || '').toLowerCase();
@@ -732,7 +774,8 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     style: null,
     busy: false,
     emptyCycles: 0,
-    startedAt: Date.now()
+    startedAt: Date.now(),
+    lastAddedAt: Date.now()
   };
 
   const ownHandle = () => {
@@ -746,7 +789,12 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   };
   const me = ownHandle();
   const tweetId = article => article.querySelector('a[href*="/status/"]')?.getAttribute('href')?.match(/\/status\/(\d+)/)?.[1] || null;
-  const authorHandle = article => article.querySelector('[data-testid="User-Name"] a[role="link"][href^="/"]')?.getAttribute('href')?.replace(/^\//, '').split('/')[0].toLowerCase() || null;
+  const authorHandle = article => {
+    const fromUserName = article.querySelector('[data-testid="User-Name"] a[href^="/"]')?.getAttribute('href')?.replace(/^\//, '').split('/')[0];
+    if (fromUserName && /^[A-Za-z0-9_]{1,15}$/.test(fromUserName)) return fromUserName.toLowerCase();
+    const fromStatus = article.querySelector('a[href*="/status/"]')?.getAttribute('href')?.match(/^\/([A-Za-z0-9_]{1,15})\/status\//)?.[1];
+    return fromStatus ? fromStatus.toLowerCase() : null;
+  };
   const userHandle = cell => {
     for (const link of cell.querySelectorAll('a[role="link"][href^="/"]')) {
       const handle = link.getAttribute('href')?.replace(/^\//, '').split('/')[0];
@@ -1002,13 +1050,19 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
         }
       }
 
-      if (!added && atBottom()) P.emptyCycles++;
-      else P.emptyCycles = 0;
+      if (added > 0) P.lastAddedAt = Date.now();
+      const loadingSpinner = !!scopeRoot.querySelector('[role="progressbar"]');
+      const hasEmptyState = !!scopeRoot.querySelector('[data-testid="emptyState"]');
+      const waitingInitialLoad = P.items.length === 0 && !hasEmptyState && (Date.now() - P.startedAt) < 15000;
+      const waitingSpinner = loadingSpinner && (Date.now() - P.lastAddedAt) < 25000;
+
+      if (!added && atBottom() && !waitingInitialLoad && !waitingSpinner) P.emptyCycles++;
+      else if (added > 0) P.emptyCycles = 0;
       if (P.emptyCycles >= 6) {
         finish('Scan complete', true);
         return;
       }
-      window.scrollBy(0, Math.max(520, window.innerHeight * 0.78));
+      if (!waitingInitialLoad) window.scrollBy(0, Math.max(520, window.innerHeight * 0.78));
     } finally {
       P.busy = false;
     }
@@ -1170,7 +1224,12 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   };
   const me = ownHandle();
   const tweetId = article => article.querySelector('a[href*="/status/"]')?.getAttribute('href')?.match(/\/status\/(\d+)/)?.[1] || null;
-  const authorHandle = article => article.querySelector('[data-testid="User-Name"] a[role="link"][href^="/"]')?.getAttribute('href')?.replace(/^\//, '').split('/')[0].toLowerCase() || null;
+  const authorHandle = article => {
+    const fromUserName = article.querySelector('[data-testid="User-Name"] a[href^="/"]')?.getAttribute('href')?.replace(/^\//, '').split('/')[0];
+    if (fromUserName && /^[A-Za-z0-9_]{1,15}$/.test(fromUserName)) return fromUserName.toLowerCase();
+    const fromStatus = article.querySelector('a[href*="/status/"]')?.getAttribute('href')?.match(/^\/([A-Za-z0-9_]{1,15})\/status\//)?.[1];
+    return fromStatus ? fromStatus.toLowerCase() : null;
+  };
   const userHandle = cell => {
     for (const link of cell.querySelectorAll('a[role="link"][href^="/"]')) {
       const handle = link.getAttribute('href')?.replace(/^\//, '').split('/')[0];
@@ -1620,14 +1679,69 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           control.click();
           let dialog = null;
           let modalCaret = null;
-          for (let w = 0; w < 14; w++) {
+          let expandedTried = false;
+          let openedPostPage = false;
+
+          const findStatusPostCaret = () => {
+            const arts = Array.from(document.querySelectorAll('[data-testid="primaryColumn"] article[data-testid="tweet"]'));
+            const match = arts.find(a => tweetId(a) === id) || arts[0];
+            const c = match?.querySelector('[data-testid="caret"]') || null;
+            return (c && c.offsetParent !== null) ? { caret: c, article: match } : null;
+          };
+
+          for (let w = 0; w < 24; w++) {
+            if (openedPostPage) {
+              const found = findStatusPostCaret();
+              if (found) { modalCaret = found.caret; break; }
+              await sleep(stepDelay(180));
+              continue;
+            }
             dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
             modalCaret = dialog?.querySelector('[data-testid="caret"]') || null;
             if (modalCaret && modalCaret.offsetParent !== null) break;
-            await sleep(stepDelay(160));
+
+            if (w >= 3 && !expandedTried) {
+              const container = dialog || document;
+              const btns = Array.from(container.querySelectorAll('button, [role="button"]')).filter(b => b.offsetParent !== null);
+              // Case A (700–999px): double-chevron expand button inside lightbox reveals tweet sidebar + caret
+              const expandBtn = btns.find(b => {
+                const d = b.querySelector('svg path')?.getAttribute('d') || '';
+                return /^M12\.04\s+2\.54/i.test(d) || /^view post$/i.test((b.getAttribute('aria-label') || '').trim());
+              });
+              if (expandBtn) {
+                expandBtn.click();
+                expandedTried = true;
+                await sleep(stepDelay(260));
+                continue;
+              }
+              // Case B (<700px): full-screen photo viewer has top-right 3-dots ("More") -> <a role="menuitem" href="/.../status/<id>">
+              const moreDots = btns.find(b => {
+                const d = b.querySelector('svg path')?.getAttribute('d') || '';
+                return /^M3\s+12c0-1\.1\.9-2\s+2-2/i.test(d) && !b.closest('[data-testid="primaryColumn"] article');
+              });
+              if (moreDots) {
+                expandedTried = true;
+                moreDots.click();
+                await sleep(stepDelay(450));
+                const viewPostLink = Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => {
+                  const h = el.getAttribute('href') || '';
+                  return h.includes(`/status/${id}`) || /\/status\/\d+$/.test(h);
+                }) || document.querySelector('a[role="menuitem"][href*="/status/"]');
+                if (viewPostLink) {
+                  viewPostLink.click();
+                  openedPostPage = true;
+                  await sleep(stepDelay(400));
+                  continue;
+                }
+              }
+            }
+            await sleep(stepDelay(180));
           }
+
           if (modalCaret) {
-            const modalArticle = dialog?.querySelector('article[data-testid="tweet"]');
+            const modalArticle = openedPostPage
+              ? (findStatusPostCaret()?.article || null)
+              : (dialog?.querySelector('article[data-testid="tweet"]') || null);
             const modalDate = modalArticle?.querySelector('time')?.getAttribute('datetime') || snap?.date || '';
             const modalText = modalArticle?.querySelector('[data-testid="tweetText"]')?.textContent || snap?.text || '';
             modalCaret.click();
@@ -1647,12 +1761,22 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
             }
           }
           await sleep(stepDelay(700));
-          const stillOpen = document.querySelector('[role="dialog"], [aria-modal="true"]');
-          if (stillOpen) {
-            const closeBtn = stillOpen.querySelector('[data-testid="app-bar-close"]');
-            if (closeBtn) closeBtn.click();
-            else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-            await sleep(stepDelay(350));
+          // Return cleanly back to /media?filter=photo via SPA (without hard reload)
+          for (let backStep = 0; backStep < 3; backStep++) {
+            const onMediaGrid = /\/media\b/i.test(location.pathname) && !/\/photo\//i.test(location.pathname);
+            const stillDialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+            if (onMediaGrid && !stillDialog) break;
+            if (stillDialog) {
+              const closeBtn = stillDialog.querySelector('[data-testid="app-bar-close"]')
+                || Array.from(stillDialog.querySelectorAll('button, [role="button"]')).find(b => /^M10\.59\s+12L4\.54\s+5\.96/i.test(b.querySelector('svg path')?.getAttribute('d') || ''));
+              if (closeBtn) closeBtn.click();
+              else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            } else {
+              const closeFull = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => b.offsetParent !== null && /^M10\.59\s+12L4\.54\s+5\.96/i.test(b.querySelector('svg path')?.getAttribute('d') || ''));
+              if (closeFull && /\/photo\//i.test(location.pathname)) closeFull.click();
+              else history.back();
+            }
+            await sleep(stepDelay(450));
           }
         } else {
           control.click();
@@ -1686,13 +1810,15 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         await stop(`Finished — ${X.successCount} ${progressVerb}`);
         return;
       }
-      if (!candidates.length && atBottom()) X.emptyCycles++;
-      else X.emptyCycles = 0;
+      const cleanupLoading = !!scopeRoot.querySelector('[role="progressbar"]');
+      const cleanupWaitingInit = X.successCount === 0 && (Date.now() - X.startedAt) < 12000;
+      if (!candidates.length && atBottom() && !cleanupLoading && !cleanupWaitingInit) X.emptyCycles++;
+      else if (candidates.length > 0) X.emptyCycles = 0;
       if (X.emptyCycles >= 6) {
         await stop(`Finished — ${X.successCount} ${progressVerb}`);
         return;
       }
-      if (candidates.length <= handled) window.scrollBy(0, Math.max(520, window.innerHeight * 0.75));
+      if (candidates.length <= handled && !cleanupWaitingInit) window.scrollBy(0, Math.max(520, window.innerHeight * 0.75));
     } finally {
       X.busy = false;
     }
@@ -1841,7 +1967,7 @@ function openSettings(scrollToId = null) {
   settingsOpen = true;
   $('openSettingsBtn').classList.add('active');
   $('settingsNewDot').hidden = true;
-  const ver = chrome.runtime.getManifest?.().version || '1.6.0';
+  const ver = chrome.runtime.getManifest?.().version || '1.6.1';
   chrome.storage.local.set({ lastSeenSettingsVersion: ver }).catch(() => {});
   $('headerBrand').hidden = true;
   $('settingsBackBtn').hidden = false;
@@ -2545,15 +2671,17 @@ async function pollLoop() {
   if (cleanupRunning) {
     const state = await executeInTab(readCleanupState);
     if (!state) {
-      pollMisses++;
-      if (pollMisses >= 3 && cleanupType === currentType) {
+      const liveTab = await chrome.tabs.get(activeTab.id).catch(() => null);
+      if (liveTab && liveTab.status === 'loading') return;
+      pollMisses = liveTab ? pollMisses + 1 : 99;
+      if (pollMisses >= 8 && cleanupType === currentType) {
         setAccountIssue('Disconnected');
         updateStatusBarUI({
           state: 'stopped',
           progressMode: 'shimmer',
           eyebrow: 'Connection lost',
           countText: 'X tab disconnected',
-          note: 'Reopen the X tab or start a new session.',
+          note: liveTab ? 'X tab reloaded or navigated away.' : 'X tab was closed.',
           noteWarn: true,
           action: { text: 'New scan', variant: 'secondary' }
         });
@@ -2629,8 +2757,10 @@ async function pollLoop() {
   const cache = tabCache[activeScanType];
   const state = await executeInTab(readPreviewState, [cache.items.length]);
   if (!state) {
-    pollMisses++;
-    if (pollMisses >= 3 && activeScanType === currentType) {
+    const liveTab = await chrome.tabs.get(activeTab.id).catch(() => null);
+    if (liveTab && liveTab.status === 'loading') return;
+    pollMisses = liveTab ? pollMisses + 1 : 99;
+    if (pollMisses >= 8 && activeScanType === currentType) {
       setAccountIssue('Disconnected');
       const desc = scanProgressDescriptor(activeScanType, cache, null);
       updateStatusBarUI({
@@ -2639,7 +2769,7 @@ async function pollLoop() {
         percent: desc.pct,
         eyebrow: 'Connection lost',
         countText: desc.countText,
-        note: 'X tab was closed or navigated away.',
+        note: liveTab ? 'X tab reloaded or navigated away.' : 'X tab was closed.',
         noteWarn: true,
         action: { text: 'New scan', variant: 'secondary' }
       });
@@ -3069,7 +3199,7 @@ async function initialize() {
   const defSpeedRadio = document.querySelector(`input[name="defaultSpeed"][value="${defaultCleanupSpeed}"]`);
   if (defSpeedRadio) defSpeedRadio.checked = true;
 
-  const currentVer = chrome.runtime.getManifest?.().version || '1.6.0';
+  const currentVer = chrome.runtime.getManifest?.().version || '1.6.1';
   const hasNewSettings = settings.lastSeenSettingsVersion !== currentVer;
   const hasNewChangelog = settings.lastSeenChangelogVersion !== currentVer;
   $('settingsNewDot').hidden = !hasNewSettings;
@@ -3155,7 +3285,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('reviewBanner').hidden = true;
   });
   $('settingsChangelogLink').addEventListener('click', () => {
-    const ver = chrome.runtime.getManifest?.().version || '1.6.0';
+    const ver = chrome.runtime.getManifest?.().version || '1.6.1';
     chrome.storage.local.set({ lastSeenChangelogVersion: ver, lastSeenSettingsVersion: ver });
     $('changelogNewPill').hidden = true;
     $('settingsNewDot').hidden = true;

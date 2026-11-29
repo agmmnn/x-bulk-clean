@@ -6,7 +6,7 @@ Before opening a pull request:
 
 1. Keep the extension free of paywalls, license checks, analytics, and unnecessary external services.
 2. Keep permissions to the minimum required by the feature.
-3. Run `node --check src/background.js src/content.js src/theme.js src/sidepanel/sidepanel.js src/history/history.js`.
+3. Run `node tests/run.mjs` (runs syntax, DOM/SVG integrity, and selector regression checks).
 4. Load the `src/` folder as an unpacked extension and test the affected action on X.
 5. Describe the behavior change, manual test performed, and any permission changes.
 
