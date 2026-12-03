@@ -18,10 +18,6 @@
 
 **X Bulk Clean** is a free, open-source Chrome extension for cleaning up your X (Twitter) account right from Chrome's Side Panel. Bulk delete tweets, replies, reposts, media, likes, and bookmarks, or mass unfollow accounts locally in your browser without subscriptions, API keys, or external servers.
 
-<p align="center">
-  <img src="https://github.com/user-attachments/assets/270940b0-aa9b-47cc-b606-5635e93f4f90" alt="X Bulk Clean Side Panel preview">
-</p>
-
 ## Features ✨
 
 - 🧩 **Direct Side Panel workflow** with 7 unified tabs: **Tweets**, **Replies**, **Reposts**, **Media (Photos & Videos)**, **Likes**, **Bookmarks**, and **Following** — stays open as you switch tabs
