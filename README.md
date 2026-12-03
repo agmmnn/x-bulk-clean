@@ -16,26 +16,30 @@
   </a>
 </p>
 
-**X Bulk Clean** is a Chrome extension for quickly cleaning up your X account. Bulk delete tweets, replies, reposts, and likes, or mass unfollow accounts without managing items one by one. It runs directly in your browser for a simple, fast, and privacy-friendly cleanup experience.
+**X Bulk Clean** is a free, open-source Chrome extension for cleaning up your X (Twitter) account right from Chrome's Side Panel. Bulk delete tweets, replies, reposts, media, likes, and bookmarks, or mass unfollow accounts locally in your browser without subscriptions, API keys, or external servers.
 
-## Features
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/270940b0-aa9b-47cc-b606-5635e93f4f90" alt="X Bulk Clean Side Panel preview">
+</p>
 
-- **Direct Side Panel workflow** with 6 unified tabs: **Tweets**, **Replies**, **Reposts**, **Media (Photos & Videos)**, **Likes**, and **Following**
-- **Preview & Select before deleting**: read-only scans stream items live into the side panel so you can review and choose exactly what to remove
-- **Flexible reply scanning**: scan clearly identified replies only, or **Posts + replies** in a single pass for manual review of possible orphan replies
-- **Smart filters & sorting**: quick date chips (**All time**, **Last 30d**, **Last 90d**, **Older than 1 year**), custom **From/To** dates, keyword/`@author`/bio search, **Min. likes**, **Media only**, **Has links**, Following filters (**Doesn't follow back**, **No profile photo**), and sorting (**Newest**, **Oldest**, **Most liked**)
-- **Fast selection**: tri-state Select All, Invert, `Shift+Click` range select, and keyboard shortcuts (`Space`, `Ctrl/Cmd+A`)
-- **Never-unfollow whitelist**: protect accounts directly from any Following row or manage protected `@handles` in Settings so they are skipped during unfollow
-- **Safety & CSV backups**: pre-selected CSV backup download before deletion, **Safe / Fast** speed modes with built-in Rate Limit Guard, typed confirmation for bulk actions, and overlap locking
-- **Live control & recovery**: Pause, Resume, or Stop active jobs at any time, view live ETA, and **Retry failed** items with one click
-- **Persistent Job History**: account-aware history with dates, counts, affected records, individual CSV downloads, and one-click **Download all CSV** export
-- **Themes & Performance mode**: System / Light / Dark theme support plus an optional Performance mode that hides photos and pauses videos while running
-- **100% local & open source**: no analytics, subscriptions, API keys, or external backend
+## Features ✨
+
+- 🧩 **Direct Side Panel workflow** with 7 unified tabs: **Tweets**, **Replies**, **Reposts**, **Media (Photos & Videos)**, **Likes**, **Bookmarks**, and **Following** — stays open as you switch tabs
+- 👀 **Preview & Select before removing**: read-only scans stream items live with author avatars and `@handle` bylines so you can inspect and pick exactly what to remove
+- 🖼️ **Flexible reply & media scanning**: scan clearly identified replies only or **Posts + replies** together; preview **Photos** and **Videos** thumbnails and delete selected media posts across all viewport widths
+- 🎛️ **Unified filters & sorting**: date presets (**All time**, **Last 30d**, **Last 90d**, **Older than 1y**) synced with custom **From/To** dates, removable active filter chips, keyword/`@author`/bio search, **Min. likes**, **Media only**, **Has links**, Following filters (**Doesn't follow back**, **No profile photo**), and sorting (**Recently bookmarked**, **Newest**, **Oldest**, **Most liked**)
+- ⚡ **Fast selection**: tri-state Select All, Invert, `Shift+Click` range select, and keyboard shortcuts (`Space`, `Ctrl/Cmd+A`)
+- 🛡️ **Never-unfollow whitelist**: protect accounts directly from any Following row or manage protected `@handles` in Settings so they are skipped during unfollow
+- 💾 **Safety & CSV backups**: pre-selected CSV backup download with post and profile links before running a cleanup, **Safe / Fast** speed modes with built-in Rate Limit Guard, typed confirmation for large/bulk actions, and overlap locking
+- ⏯️ **Live control & recovery**: Pause, Resume, or Stop active jobs at any time, view live ETA, and **Retry failed** items with one click
+- 📋 **Persistent Job History**: account-aware history with dates, counts, affected records, individual CSV downloads, and one-click **Download all CSV** export
+- 🎨 **Themes & Performance mode**: System / Light / Dark theme support plus an optional Performance mode that hides photos and pauses videos while running
+- 🔒 **100% local & open source**: no analytics, subscriptions, API keys, or external backend
 
 ## Requirements
 
 - **Google Chrome 116 or newer** (required for the Side Panel API)
-- Works across **all X display languages** (language-independent selectors)
+- Works across **all X display languages** (language-independent selectors — no need to switch X to English)
 
 ## Install from Chrome Web Store
 
@@ -43,7 +47,7 @@ The easiest way to install X Bulk Clean:
 
 1. Visit the [Chrome Web Store listing](https://chromewebstore.google.com/detail/bcpkijoolaciolfegopiaifmoedbolgg).
 2. Click **Add to Chrome**.
-3. Sign in to X, open the extension, and choose an action.
+3. Sign in to X, open the extension, and choose a tab.
 
 ## Install from source
 
@@ -52,14 +56,20 @@ The easiest way to install X Bulk Clean:
 3. Enable **Developer mode** (toggle in the top-right corner).
 4. Click **Load unpacked** (top-left corner).
 5. Select the `src` folder inside the cloned repository.
-6. Sign in to X, open the extension, and choose an action.
+6. Sign in to X, open the extension, and choose a tab.
 
 ## Development & Packaging
+
+Run the local regression suite (zero dependencies, requires Node.js):
+
+```bash
+node tests/run.mjs
+```
 
 To bundle the extension into a clean ZIP archive ready for the Chrome Web Store:
 1. Make the packaging script executable (if not already): `chmod +x package.sh`
 2. Run `./package.sh` in the project root.
-3. This creates a release-ready `x-bulk-clean-v<version>.zip` excluding git metadata, documentation, and editor files.
+3. This creates a release-ready `x-bulk-clean-v<version>.zip` excluding git metadata, tests, documentation, and editor files.
 
 ## Important safety notes
 
