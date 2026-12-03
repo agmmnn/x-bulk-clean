@@ -2,6 +2,7 @@ const ACTION_LABELS = {
   delete: 'Deleted tweets',
   deleteMedia: 'Deleted media',
   unlike: 'Cleared likes',
+  unbookmark: 'Cleared bookmarks',
   unrepost: 'Removed reposts',
   deleteReplies: 'Deleted replies',
   followVerified: 'Followed verified accounts',
@@ -65,6 +66,7 @@ function flattenBackup(backup = {}) {
   (backup.replies || []).forEach(item => addPost('Deleted reply', item));
   (backup.media || []).forEach(item => addPost(item.mediaKind === 'video' ? 'Deleted video' : 'Deleted photo', item));
   (backup.unliked || []).forEach(item => addPost('Unliked post', item));
+  (backup.unbookmarked || []).forEach(item => addPost('Removed bookmark', item));
   (backup.unreposted || []).forEach(item => addPost('Removed repost', item));
   (backup.follows || []).forEach(item => addUser('Followed', item));
   (backup.unfollows || []).forEach(item => addUser('Unfollowed', item));

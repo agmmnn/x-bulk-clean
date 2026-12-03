@@ -2,6 +2,20 @@
 
 All notable changes are documented here. Releases before `1.4.0` are not reconstructed in detail.
 
+## [1.7.0] - 2026-12-03 ✨
+
+### Added 🚀
+
+- 🔖 **Bookmarks tab**: Scan your X Bookmarks (supports both `/i/bookmarks` and `/i/history`), filter by keyword, `@author`, tweet publish date, likes, media, or links, and bulk-remove selected bookmarks with CSV backup & Job History support.
+- 🏷️ **Removable active filter chips & Apply button**: Applying filters collapses the Filters drawer and surfaces active filters (`Last 30d ✕`, `♥ ≥10 ✕`, `Media only ✕`, etc.) directly under the search bar for one-click removal.
+- 👤 **Author avatars & `@handle` in post rows**: Every post row now displays a compact author avatar and `@handle · date` byline for faster scanning and review.
+
+### Improved 🎨
+
+- 🧭 **Tab bar overflow navigation**: Added smooth edge fades, scroll arrows (`‹` / `›`), and centered `scrollIntoView` so active tabs (like Bookmarks and Following) are never clipped.
+- 📅 **Unified date filters & honest Bookmarks sort**: Preset chips (`All time`, `Last 30d`, `Last 90d` | `Older than 1y`) now directly populate `From` / `To` date fields as a single model, Bookmarks defaults to `Recently bookmarked` order with a clear note that date filters match tweet publish date.
+- 🎯 **Consistent visual hierarchy & honest confirmation copy**: Unified primary actions to one blue family and destructive/removal actions to one red family, replaced "Reversible action" with an honest explanation that X has no bulk undo (with CSV link backups), added a constant Safe/Fast pacing hint, neutralized row like counts, surfaced a Shift+Click range-selection tip, and improved footer contrast.
+
 ## [1.6.1] - 2026-11-29 ✨
 
 ### Fixed 🐛

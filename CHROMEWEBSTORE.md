@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — X Bulk Clean
 
-> Last Updated: 2026-11-29
+> Last Updated: 2026-12-03
 
 ## Store Listing
 
@@ -21,6 +21,7 @@ WHAT YOU CAN CLEAN
 • Reposts — Undo retweets/reposts in bulk
 • Media — Preview thumbnails of your Photos and Videos and delete selected media posts in bulk
 • Likes — Review and unlike old posts
+• Bookmarks — Scan saved bookmarks, filter by keyword, @author, or tweet date, and remove selected bookmarks in bulk
 • Following — Mass unfollow accounts, with filters for accounts that don't follow back or have no profile photo
 
 PREVIEW & SELECT BEFORE YOU DELETE
@@ -33,7 +34,7 @@ Unlike blind mass-deleters, X Bulk Clean lets you run a read-only scan first and
 
 BUILT-IN SAFETY & BACKUPS
 • Never-Unfollow Whitelist — Protect important accounts with one click so they are always skipped during unfollow
-• Automatic CSV Backups — Download a local CSV copy of your selected tweets, replies, reposts, media, likes, or following list before deletion
+• Automatic CSV Backups — Download a local CSV copy of your selected tweets, replies, reposts, media, likes, bookmarks, or following list before deletion
 • Safe & Fast Speed Modes — Built-in pacing and Rate Limit Guard help avoid temporary X limits
 • Pause, Resume & Retry — Pause or stop any job at any time, track live ETA, and retry failed items with one click
 • Persistent Job History — Review past cleanups per account and export CSV reports anytime
@@ -47,14 +48,14 @@ DESIGNED TO STAY OUT OF YOUR WAY
 HOW TO USE
 1. Sign in to x.com (or twitter.com) in Chrome.
 2. Click the X Bulk Clean icon in your toolbar to open the Side Panel.
-3. Pick a tab (Tweets, Replies, Reposts, Media, Likes, or Following) and click Scan.
+3. Pick a tab (Tweets, Replies, Reposts, Media, Likes, Bookmarks, or Following) and click Scan.
 4. Filter and select the items you want to remove, keep CSV backup checked, and confirm.
 
 PRIVACY & OPEN SOURCE
 X Bulk Clean collects zero user data and makes zero requests to third-party servers. Everything runs locally in your browser.
 Source code & issue tracker: https://github.com/agmmnn/x-bulk-clean
 
-Note: Deleting tweets, replies, media, likes, reposts, or unfollowing accounts on X is permanent and cannot be undone by the extension. Exporting a CSV backup before running large cleanups is strongly recommended.
+Note: Deleting tweets, replies, media, likes, bookmarks, reposts, or unfollowing accounts on X cannot be undone in bulk by X. Exporting a CSV backup before running large cleanups is strongly recommended.
 
 **Category**
 Productivity
@@ -143,6 +144,7 @@ X Bulk Clean Contributors
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 1.7.0 | 2026-12-03 | Added Bookmarks tab (`/i/bookmarks` & `/i/history`), tab bar overflow arrows/fades, unified date filters with removable active filter chips, post row avatars & `@author` bylines, unified primary/destructive color hierarchy, and honest confirmation copy. | Released |
 | 1.6.1 | 2026-11-29 | Fixed tab-load navigation race ("tab closed" false alert), all-viewport Media photo deletion, premature 0-result scans while X is still loading, and kept the Side Panel persistent across tab switches. | Released |
 | 1.6.0 | 2026-11-27 | Added dedicated Media tab (Photos & Videos with visual thumbnails), full language-independent X support, reliable account detection with auto-retry and Check again button, `/reposts` & `/i/history/likes` support, and Following scan & UI fixes. | Released |
 | 1.5.2 | 2026-11-24 | Added Side Panel notice when X display language is not set to English (with quick link to X language settings) and documented the requirement in README. | Released |

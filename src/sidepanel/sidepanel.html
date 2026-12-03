@@ -36,13 +36,14 @@
       --ink-secondary: #4b4e57;
       --ink-meta: #5e626e;
 
-      --accent: #3f5ce0;
+      --accent: #2f4fd0;
+      --accent-hover: #243fb3;
       --accent-ink: #ffffff;
-      --accent-soft: rgba(63, 92, 224, 0.10);
-      --accent-border: rgba(63, 92, 224, 0.36);
+      --accent-soft: rgba(47, 79, 208, 0.10);
+      --accent-border: rgba(47, 79, 208, 0.36);
 
-      --cta-bg: #18181b;
-      --cta-hover: #2c2d33;
+      --cta-bg: #2f4fd0;
+      --cta-hover: #243fb3;
       --cta-ink: #ffffff;
 
       --disabled-bg: #e4e6ec;
@@ -53,6 +54,7 @@
       --green-border: rgba(21, 128, 61, 0.22);
 
       --danger: #dc2626;
+      --danger-bg: #dc2626;
       --danger-hover: #b91c1c;
       --danger-soft: #fef2f2;
       --danger-border: rgba(220, 38, 38, 0.28);
@@ -87,14 +89,15 @@
         --ink-secondary: light-dark(#4b4e57, #b8bcc8);
         --ink-meta: light-dark(#5e626e, #979cab);
 
-        --accent: light-dark(#3f5ce0, #7f9cff);
-        --accent-ink: light-dark(#ffffff, #0e1018);
-        --accent-soft: light-dark(rgba(63, 92, 224, 0.10), rgba(127, 156, 255, 0.15));
-        --accent-border: light-dark(rgba(63, 92, 224, 0.36), rgba(127, 156, 255, 0.44));
+        --accent: light-dark(#2f4fd0, #7f9cff);
+        --accent-hover: light-dark(#243fb3, #6385ff);
+        --accent-ink: #ffffff;
+        --accent-soft: light-dark(rgba(47, 79, 208, 0.10), rgba(127, 156, 255, 0.15));
+        --accent-border: light-dark(rgba(47, 79, 208, 0.36), rgba(127, 156, 255, 0.44));
 
-        --cta-bg: light-dark(#18181b, #f4f5f7);
-        --cta-hover: light-dark(#2c2d33, #ffffff);
-        --cta-ink: light-dark(#ffffff, #111317);
+        --cta-bg: light-dark(#2f4fd0, #3b5be0);
+        --cta-hover: light-dark(#243fb3, #4c6cf0);
+        --cta-ink: #ffffff;
 
         --disabled-bg: light-dark(#e4e6ec, #262a33);
         --disabled-ink: light-dark(#6e7280, #8b90a0);
@@ -104,6 +107,7 @@
         --green-border: light-dark(rgba(21, 128, 61, 0.22), rgba(74, 222, 128, 0.28));
 
         --danger: light-dark(#dc2626, #f87171);
+        --danger-bg: light-dark(#dc2626, #dc2626);
         --danger-hover: light-dark(#b91c1c, #ef4444);
         --danger-soft: light-dark(#fef2f2, rgba(248, 113, 113, 0.13));
         --danger-border: light-dark(rgba(220, 38, 38, 0.28), rgba(248, 113, 113, 0.35));
@@ -127,17 +131,19 @@
           --ink-secondary: #b8bcc8;
           --ink-meta: #979cab;
           --accent: #7f9cff;
+          --accent-hover: #6385ff;
           --accent-soft: rgba(127, 156, 255, 0.15);
           --accent-border: rgba(127, 156, 255, 0.44);
-          --cta-bg: #f4f5f7;
-          --cta-hover: #ffffff;
-          --cta-ink: #111317;
+          --cta-bg: #3b5be0;
+          --cta-hover: #4c6cf0;
+          --cta-ink: #ffffff;
           --disabled-bg: #262a33;
           --disabled-ink: #8b90a0;
           --green: #4ade80;
           --green-soft: rgba(74, 222, 128, 0.12);
           --green-border: rgba(74, 222, 128, 0.28);
           --danger: #f87171;
+          --danger-bg: #dc2626;
           --danger-hover: #ef4444;
           --danger-soft: rgba(248, 113, 113, 0.13);
           --danger-border: rgba(248, 113, 113, 0.35);
@@ -157,17 +163,19 @@
         --ink-secondary: #b8bcc8;
         --ink-meta: #979cab;
         --accent: #7f9cff;
+        --accent-hover: #6385ff;
         --accent-soft: rgba(127, 156, 255, 0.15);
         --accent-border: rgba(127, 156, 255, 0.44);
-        --cta-bg: #f4f5f7;
-        --cta-hover: #ffffff;
-        --cta-ink: #111317;
+        --cta-bg: #3b5be0;
+        --cta-hover: #4c6cf0;
+        --cta-ink: #ffffff;
         --disabled-bg: #262a33;
         --disabled-ink: #8b90a0;
         --green: #4ade80;
         --green-soft: rgba(74, 222, 128, 0.12);
         --green-border: rgba(74, 222, 128, 0.28);
         --danger: #f87171;
+        --danger-bg: #dc2626;
         --danger-hover: #ef4444;
         --danger-soft: rgba(248, 113, 113, 0.13);
         --danger-border: rgba(248, 113, 113, 0.35);
@@ -541,13 +549,69 @@
     .profile-card.compact .profile-stats-collapse { grid-template-rows: 0fr; opacity: 0; }
 
     /* Single-row 6-tab bar with count badges & compact adaptation */
+    .tabs-wrap {
+      position: relative;
+      display: flex;
+      align-items: stretch;
+    }
+    .tabs-wrap[hidden] { display: none; }
+    .tabs-wrap::before,
+    .tabs-wrap::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 32px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 150ms ease;
+      z-index: 2;
+    }
+    .tabs-wrap::before {
+      left: 0;
+      background: linear-gradient(90deg, var(--bg) 35%, transparent);
+    }
+    .tabs-wrap::after {
+      right: 0;
+      background: linear-gradient(270deg, var(--bg) 35%, transparent);
+    }
+    .tabs-wrap[data-overflow-left="true"]::before { opacity: 1; }
+    .tabs-wrap[data-overflow-right="true"]::after { opacity: 1; }
+    .tabs-scroll-btn {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--border);
+      border-radius: var(--r-pill);
+      background: var(--bg);
+      color: var(--ink-secondary);
+      font-size: 14px;
+      font-weight: 700;
+      line-height: 1;
+      cursor: pointer;
+      z-index: 3;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+      transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+    }
+    .tabs-scroll-btn.left { left: 4px; }
+    .tabs-scroll-btn.right { right: 4px; }
+    .tabs-scroll-btn:hover { background: var(--surface); color: var(--ink); border-color: var(--border-strong); }
+    .tabs-scroll-btn[hidden] { display: none; }
     .tablist {
+      flex: 1 1 auto;
+      min-width: 0;
       display: flex;
       gap: 2px;
       padding: 0 var(--sp-2);
       overflow-x: auto;
       scrollbar-width: none;
       scroll-snap-type: inline proximity;
+      scroll-behavior: smooth;
     }
     .tablist[hidden] { display: none; }
     .tablist::-webkit-scrollbar { display: none; }
@@ -556,6 +620,7 @@
       flex: 1 0 auto;
       min-block-size: 36px;
       padding: 0 7px 2px;
+      scroll-margin-inline: 28px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -960,16 +1025,24 @@
 
     .chip-row {
       display: flex;
+      align-items: center;
       gap: 6px;
       overflow-x: auto;
       scrollbar-width: none;
     }
     .chip-row::-webkit-scrollbar { display: none; }
     .chip-row[hidden] { display: none; }
+    .chip-divider {
+      flex: none;
+      width: 1px;
+      height: 16px;
+      background: var(--border-strong);
+      margin: 0 1px;
+    }
     .chip {
       flex: none;
       min-block-size: 27px;
-      padding: 0 11px;
+      padding: 0 10px;
       border: 1px solid var(--border);
       border-radius: var(--r-pill);
       background: var(--bg);
@@ -981,14 +1054,58 @@
     }
     .chip:active { transform: scale(.96); }
     .chip[aria-pressed="true"] {
-      border-color: var(--accent);
-      background: var(--accent);
-      color: var(--accent-ink);
+      border-color: var(--cta-bg);
+      background: var(--cta-bg);
+      color: var(--cta-ink);
       box-shadow: 0 2px 8px var(--accent-soft);
     }
     @media (hover: hover) and (pointer: fine) {
       .chip:hover:not([aria-pressed="true"]) { border-color: var(--accent-border); color: var(--ink); }
     }
+
+    /* Active removable filter chips */
+    .active-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .active-filters[hidden] { display: none; }
+    .active-filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-block-size: 23px;
+      padding: 0 8px;
+      border: 1px solid var(--accent-border);
+      border-radius: var(--r-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+    .active-filter-chip:hover {
+      background: var(--cta-bg);
+      border-color: var(--cta-bg);
+      color: var(--cta-ink);
+    }
+    .active-filter-chip .chip-x { font-size: 11px; line-height: 1; opacity: 0.85; }
+    .date-note {
+      margin: 0;
+      font-size: 11px;
+      color: var(--ink-secondary);
+      line-height: 1.3;
+    }
+    .date-note[hidden] { display: none; }
+    .selection-tip {
+      font-size: 11px;
+      color: var(--ink-meta);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .selection-tip[hidden] { display: none; }
 
     /* Expandable Filters Drawer */
     .filter-drawer {
@@ -1025,7 +1142,20 @@
       cursor: pointer;
     }
     .check-inline input { width: 15px; height: 15px; margin: 0; }
-    .filter-foot { display: flex; justify-content: flex-end; }
+    .filter-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+    .btn-apply {
+      min-block-size: 28px;
+      padding: 0 12px;
+      border: 0;
+      border-radius: var(--r-btn);
+      background: var(--cta-bg);
+      color: var(--cta-ink);
+      font-size: var(--fs-meta);
+      font-weight: 650;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+    .btn-apply:hover { background: var(--cta-hover); }
     .text-btn {
       min-block-size: 26px;
       padding: 0 6px;
@@ -1234,16 +1364,7 @@
       gap: var(--sp-2);
     }
     .prescan-title { font-size: var(--fs-meta); font-weight: 700; color: var(--ink-secondary); }
-    .prescan-card input {
-      width: 100%;
-      height: 32px;
-      padding: 0 10px;
-      border: 1px solid var(--border);
-      border-radius: var(--r-btn);
-      background: var(--bg);
-      color: var(--ink);
-      font-size: var(--fs-meta);
-    }
+    .prescan-card .search-wrap input { background: var(--bg); }
 
     /* First-open empty illustration (centers cleanly in available space) */
     .first-scan-empty {
@@ -1290,9 +1411,9 @@
       text-wrap: balance;
     }
 
-    /* Quiet destructive text link under sticky Scan CTA (neutral gray by default, colored on hover/focus) */
+    /* Quiet destructive text link under sticky Scan CTA */
     .quiet-bulk-wrap {
-      margin-top: 14px;
+      margin-top: 10px;
       display: flex;
       justify-content: center;
     }
@@ -1302,21 +1423,17 @@
       border: 0;
       border-radius: var(--r-btn);
       background: transparent;
-      color: var(--ink-meta);
+      color: var(--danger);
+      opacity: 0.88;
       font-size: var(--fs-meta);
-      font-weight: 550;
+      font-weight: 600;
       cursor: pointer;
-      transition: color 140ms ease, background-color 140ms ease;
+      transition: opacity 140ms ease, background-color 140ms ease;
     }
     .quiet-bulk-link:hover:not(:disabled),
     .quiet-bulk-link:focus-visible:not(:disabled) {
-      color: var(--danger);
+      opacity: 1;
       background: var(--danger-soft);
-    }
-    .quiet-bulk-link.reversible:hover:not(:disabled),
-    .quiet-bulk-link.reversible:focus-visible:not(:disabled) {
-      color: var(--amber);
-      background: var(--amber-soft);
     }
     .quiet-bulk-link:disabled { color: var(--disabled-ink); opacity: 0.55; cursor: not-allowed; }
 
@@ -1337,7 +1454,8 @@
       margin: 0;
       text-align: center;
       font-size: var(--fs-meta);
-      color: var(--ink-meta);
+      font-weight: 500;
+      color: var(--ink-secondary);
     }
     .disabled-reason {
       margin: 0;
@@ -1511,7 +1629,40 @@
       text-transform: uppercase;
       border: 1px solid var(--border);
     }
+    .row-avatar.post-avatar {
+      width: 24px;
+      height: 24px;
+      flex-basis: 24px;
+      margin-top: 1px;
+      font-size: 9.5px;
+    }
     .row-avatar img { width: 100%; height: 100%; object-fit: cover; }
+    .row-byline {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: var(--fs-meta);
+      color: var(--ink-meta);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .row-author {
+      font-weight: 650;
+      color: var(--ink-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .row-likes {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: var(--fs-meta);
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-meta);
+      flex: none;
+    }
     .row-thumb {
       position: relative;
       width: 48px;
@@ -1604,7 +1755,6 @@
     }
     .pill.follows-you { background: var(--green-soft); color: var(--green); }
     .pill.protected-pill { background: var(--accent-soft); color: var(--accent); }
-    .pill.likes-pill { background: rgba(244, 63, 94, 0.11); color: light-dark(#be123c, #fda4af); }
 
     .row-actions {
       display: flex;
@@ -1688,12 +1838,11 @@
       transition: background-color 140ms ease, transform 120ms var(--ease);
     }
     .action-cta:active:not(:disabled) { transform: scale(.985); }
-    /* Permanent delete: crisp red */
-    .action-cta[data-tone="danger"] { background: var(--danger); color: #fff; }
-    .action-cta[data-tone="danger"]:hover:not(:disabled) { background: var(--danger-hover); }
-    /* Reversible (unfollow/unlike/unrepost): amber */
-    .action-cta[data-tone="reversible"] { background: var(--amber); color: #fff; }
-    .action-cta[data-tone="reversible"]:hover:not(:disabled) { background: var(--amber-hover); }
+    /* Single unified destructive red for all removal/delete CTAs */
+    .action-cta[data-tone="danger"],
+    .action-cta[data-tone="reversible"] { background: var(--danger-bg); color: #fff; }
+    .action-cta[data-tone="danger"]:hover:not(:disabled),
+    .action-cta[data-tone="reversible"]:hover:not(:disabled) { background: var(--danger-hover); }
     /* Disabled: neutral gray, NEVER pale pink! */
     .action-cta:disabled {
       background: var(--disabled-bg);
@@ -1923,7 +2072,15 @@
     .pop-link .icon { width: 15px; height: 15px; color: var(--ink-secondary); }
     .pop-link.github .icon { fill: currentColor; stroke: none; }
 
-    .menu-popover { width: 196px; padding: 6px; }
+    .menu-popover { width: 204px; padding: 6px; }
+    .menu-tip {
+      margin-top: 4px;
+      padding: 6px var(--sp-2) 4px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--ink-meta);
+      line-height: 1.3;
+    }
 
     /* Bottom Sheet Confirmation Dialog */
     dialog.bottom-sheet {
@@ -2003,16 +2160,19 @@
       cursor: pointer;
     }
     .speed-seg input:checked + span { background: var(--bg); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.10); }
-    .speed-warn {
+    .speed-hint {
       margin: 0;
+      font-size: var(--fs-meta);
+      color: var(--ink-secondary);
+      line-height: 1.35;
+    }
+    .speed-hint.warn {
       padding: 6px var(--sp-2);
       border-radius: var(--r-btn);
       background: var(--amber-soft);
       border: 1px solid var(--amber-border);
       color: var(--amber);
-      font-size: var(--fs-meta);
     }
-    .speed-warn[hidden] { display: none; }
 
     .typed-confirm {
       padding: var(--sp-2) var(--sp-3);
@@ -2040,8 +2200,8 @@
     .sheet-actions { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-2); }
     .sheet-actions button { min-block-size: 40px; border-radius: var(--r-btn); font-size: var(--fs-body); font-weight: 700; cursor: pointer; }
     .sheet-cancel { border: 1px solid var(--border-strong); background: var(--bg); color: var(--ink); }
-    .sheet-confirm { border: 0; background: var(--danger); color: #fff; }
-    .sheet-confirm[data-tone="reversible"] { background: var(--amber); color: #fff; }
+    .sheet-confirm { border: 0; background: var(--danger-bg); color: #fff; }
+    .sheet-confirm:hover:not(:disabled) { background: var(--danger-hover); }
     .sheet-confirm:disabled { background: var(--disabled-bg); color: var(--disabled-ink); cursor: not-allowed; }
 
     .panel-footer {
@@ -2066,6 +2226,7 @@
     <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z"/></symbol>
     <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
     <symbol id="i-heart" viewBox="0 0 24 24"><path d="M19.5 12.6 12 20l-7.5-7.4A5.5 5.5 0 0 1 12 4.6a5.5 5.5 0 0 1 7.5 8Z"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></symbol>
     <symbol id="i-repeat" viewBox="0 0 24 24"><path d="m17 1 4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 23l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3"/></symbol>
     <symbol id="i-user-minus" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M16 11h6"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
@@ -2141,25 +2302,32 @@
         </div>
       </div>
 
-      <div id="categoryTabs" class="tablist" role="tablist" aria-label="Cleanup category">
-        <button id="tab-tweets" class="tab-btn" type="button" role="tab" data-type="tweets" aria-selected="true" tabindex="0" aria-label="Tweets" title="Tweets">
-          <svg class="icon" aria-hidden="true"><use href="#i-file"/></svg><span class="tab-label">Tweets</span><span id="badge-tweets" class="tab-badge" hidden>0</span>
-        </button>
-        <button id="tab-replies" class="tab-btn" type="button" role="tab" data-type="replies" aria-selected="false" tabindex="-1" aria-label="Replies" title="Replies">
-          <svg class="icon" aria-hidden="true"><use href="#i-message"/></svg><span class="tab-label">Replies</span><span id="badge-replies" class="tab-badge" hidden>0</span>
-        </button>
-        <button id="tab-reposts" class="tab-btn" type="button" role="tab" data-type="reposts" aria-selected="false" tabindex="-1" aria-label="Reposts" title="Reposts">
-          <svg class="icon" aria-hidden="true"><use href="#i-repeat"/></svg><span class="tab-label">Reposts</span><span id="badge-reposts" class="tab-badge" hidden>0</span>
-        </button>
-        <button id="tab-media" class="tab-btn" type="button" role="tab" data-type="media" aria-selected="false" tabindex="-1" aria-label="Media" title="Media">
-          <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg><span class="tab-label">Media</span><span id="badge-media" class="tab-badge" hidden>0</span>
-        </button>
-        <button id="tab-likes" class="tab-btn" type="button" role="tab" data-type="likes" aria-selected="false" tabindex="-1" aria-label="Likes" title="Likes">
-          <svg class="icon" aria-hidden="true"><use href="#i-heart"/></svg><span class="tab-label">Likes</span><span id="badge-likes" class="tab-badge" hidden>0</span>
-        </button>
-        <button id="tab-unfollow" class="tab-btn" type="button" role="tab" data-type="unfollow" aria-selected="false" tabindex="-1" aria-label="Following" title="Following">
-          <svg class="icon" aria-hidden="true"><use href="#i-user-minus"/></svg><span class="tab-label">Following</span><span id="badge-unfollow" class="tab-badge" hidden>0</span>
-        </button>
+      <div id="categoryTabsWrap" class="tabs-wrap">
+        <button id="tabsScrollLeft" class="tabs-scroll-btn left" type="button" aria-label="Scroll tabs left" hidden>‹</button>
+        <div id="categoryTabs" class="tablist" role="tablist" aria-label="Cleanup category">
+          <button id="tab-tweets" class="tab-btn" type="button" role="tab" data-type="tweets" aria-selected="true" tabindex="0" aria-label="Tweets" title="Tweets">
+            <svg class="icon" aria-hidden="true"><use href="#i-file"/></svg><span class="tab-label">Tweets</span><span id="badge-tweets" class="tab-badge" hidden>0</span>
+          </button>
+          <button id="tab-replies" class="tab-btn" type="button" role="tab" data-type="replies" aria-selected="false" tabindex="-1" aria-label="Replies" title="Replies">
+            <svg class="icon" aria-hidden="true"><use href="#i-message"/></svg><span class="tab-label">Replies</span><span id="badge-replies" class="tab-badge" hidden>0</span>
+          </button>
+          <button id="tab-reposts" class="tab-btn" type="button" role="tab" data-type="reposts" aria-selected="false" tabindex="-1" aria-label="Reposts" title="Reposts">
+            <svg class="icon" aria-hidden="true"><use href="#i-repeat"/></svg><span class="tab-label">Reposts</span><span id="badge-reposts" class="tab-badge" hidden>0</span>
+          </button>
+          <button id="tab-media" class="tab-btn" type="button" role="tab" data-type="media" aria-selected="false" tabindex="-1" aria-label="Media" title="Media">
+            <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg><span class="tab-label">Media</span><span id="badge-media" class="tab-badge" hidden>0</span>
+          </button>
+          <button id="tab-likes" class="tab-btn" type="button" role="tab" data-type="likes" aria-selected="false" tabindex="-1" aria-label="Likes" title="Likes">
+            <svg class="icon" aria-hidden="true"><use href="#i-heart"/></svg><span class="tab-label">Likes</span><span id="badge-likes" class="tab-badge" hidden>0</span>
+          </button>
+          <button id="tab-bookmarks" class="tab-btn" type="button" role="tab" data-type="bookmarks" aria-selected="false" tabindex="-1" aria-label="Bookmarks" title="Bookmarks">
+            <svg class="icon" aria-hidden="true"><use href="#i-bookmark"/></svg><span class="tab-label">Bookmarks</span><span id="badge-bookmarks" class="tab-badge" hidden>0</span>
+          </button>
+          <button id="tab-unfollow" class="tab-btn" type="button" role="tab" data-type="unfollow" aria-selected="false" tabindex="-1" aria-label="Following" title="Following">
+            <svg class="icon" aria-hidden="true"><use href="#i-user-minus"/></svg><span class="tab-label">Following</span><span id="badge-unfollow" class="tab-badge" hidden>0</span>
+          </button>
+        </div>
+        <button id="tabsScrollRight" class="tabs-scroll-btn right" type="button" aria-label="Scroll tabs right" hidden>›</button>
       </div>
 
       <div id="otherTabWarning" class="tab-warning" hidden>
@@ -2194,10 +2362,11 @@
       <!-- Sticky Review Toolbar -->
       <section id="reviewToolbar" class="review-toolbar" hidden>
         <div class="toolbar-row">
-          <label class="select-all-wrap" title="Select or deselect all filtered items (Ctrl/Cmd+A)">
+          <label class="select-all-wrap" title="Select or deselect all filtered items (Ctrl/Cmd+A). Tip: Shift+Click to select a range.">
             <input id="selectAllCheckbox" type="checkbox">
             <span id="selectAllLabel">0 of 0</span>
           </label>
+          <span id="selectionTip" class="selection-tip" hidden>Shift+Click for range</span>
           <span id="protectedCounter" class="protected-count" title="Protected accounts are skipped during unfollow" hidden>0 protected</span>
           <span class="toolbar-spacer"></span>
           <button id="sortBtn" class="sort-btn" type="button" popovertarget="sortMenu" aria-label="Sort order" title="Sort order">
@@ -2217,16 +2386,20 @@
         <div class="toolbar-row">
           <label class="search-wrap">
             <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-            <input id="resultSearch" type="search" placeholder="Filter by keyword or @handle…" aria-label="Filter items">
+            <input id="resultSearch" type="search" placeholder="Filter by keyword or @author…" aria-label="Filter items">
           </label>
         </div>
 
-        <!-- Post date chips (hidden on Following) -->
-        <div id="postChips" class="chip-row" role="group" aria-label="Quick date filters">
+        <!-- Active removable filter chips -->
+        <div id="activeFiltersRow" class="active-filters" aria-label="Active filters" hidden></div>
+
+        <!-- Post date preset chips (unified with From/To inputs) -->
+        <div id="postChips" class="chip-row" role="group" aria-label="Quick date presets">
           <button class="chip" type="button" data-preset="all" aria-pressed="true">All time</button>
           <button class="chip" type="button" data-preset="30d" aria-pressed="false">Last 30d</button>
           <button class="chip" type="button" data-preset="90d" aria-pressed="false">Last 90d</button>
-          <button class="chip" type="button" data-preset="older1y" aria-pressed="false">Older than 1 year</button>
+          <span class="chip-divider" aria-hidden="true"></span>
+          <button class="chip" type="button" data-preset="older1y" aria-pressed="false">Older than 1y</button>
         </div>
 
         <!-- Following chips (shown only on Following) -->
@@ -2240,6 +2413,7 @@
           <div id="postFilterFields" class="filter-grid">
             <label class="filter-field">From date<input id="dateFrom" type="date"></label>
             <label class="filter-field">To date<input id="dateTo" type="date"></label>
+            <p id="filterDateNote" class="date-note full" hidden>Date filters match tweet publish date.</p>
             <label class="filter-field full">Min. likes<input id="minLikes" type="number" min="0" step="1" placeholder="e.g. 10"></label>
             <div class="filter-checks full">
               <label class="check-inline"><input id="filterMediaOnly" type="checkbox">Media only</label>
@@ -2250,7 +2424,8 @@
             <label class="check-inline"><input id="filterHideProtected" type="checkbox">Hide protected accounts</label>
           </div>
           <div class="filter-foot">
-            <button id="clearFilters" class="text-btn" type="button">Clear filters</button>
+            <button id="clearFilters" class="text-btn" type="button">Clear all</button>
+            <button id="applyFilters" class="btn-apply" type="button">Apply</button>
           </div>
         </div>
       </section>
@@ -2290,14 +2465,19 @@
 
         <!-- Pre-scan filters -->
         <div id="prescanBox" class="prescan-card">
-          <span class="prescan-title">Pre-scan filters (optional)</span>
-          <input id="prescanKeyword" type="search" placeholder="Keyword or @handle to focus on…" aria-label="Pre-scan keyword filter">
+          <span class="prescan-title">Filter before scanning</span>
+          <label class="search-wrap">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="prescanKeyword" type="search" placeholder="Keyword or @author…" aria-label="Pre-scan keyword filter">
+          </label>
           <div id="prescanDateChips" class="chip-row" role="group" aria-label="Pre-scan date filter">
             <button class="chip" type="button" data-pre-preset="all" aria-pressed="true">All time</button>
             <button class="chip" type="button" data-pre-preset="30d" aria-pressed="false">Last 30d</button>
             <button class="chip" type="button" data-pre-preset="90d" aria-pressed="false">Last 90d</button>
-            <button class="chip" type="button" data-pre-preset="older1y" aria-pressed="false">Older than 1 year</button>
+            <span class="chip-divider" aria-hidden="true"></span>
+            <button class="chip" type="button" data-pre-preset="older1y" aria-pressed="false">Older than 1y</button>
           </div>
+          <p id="prescanDateNote" class="date-note" hidden>Date filter matches tweet publish date.</p>
         </div>
 
         <div id="lastScanCard" class="last-scan-line" hidden>
@@ -2435,13 +2615,13 @@
           </div>
         </div>
 
-        <div class="settings-about">X Bulk Clean v1.6.1 · Processed locally in your browser.</div>
+        <div class="settings-about">X Bulk Clean v1.7.0 · Processed locally in your browser.</div>
       </section>
     </main>
 
     <!-- STICKY BOTTOM BAR: IDLE SCAN CTA + QUIET DESTRUCTIVE LINK -->
     <footer id="idleBottomBar" class="bottom-bar" hidden>
-      <p class="scan-hint" style="margin-bottom:8px">Read-only scan · runs locally in your browser</p>
+      <p class="scan-hint" style="margin-bottom:8px">🔒 Read-only scan · runs locally in your browser</p>
       <button id="startScan" class="btn-primary" type="button" disabled>Scan tweets</button>
       <div class="quiet-bulk-wrap">
         <button id="startBulkAll" class="quiet-bulk-link" type="button" disabled>Delete without preview…</button>
@@ -2462,6 +2642,7 @@
     <button id="menuInvert" class="pop-link" type="button" style="width:100%">Invert selection</button>
     <button id="menuClear" class="pop-link" type="button" style="width:100%">Clear selection</button>
     <button id="menuOpenSettings" class="pop-link" type="button" style="width:100%">Manage whitelist…</button>
+    <div class="menu-tip">Tip: Shift+Click any two rows to select a range.</div>
   </div>
 
   <!-- BOTTOM SHEET CONFIRMATION DIALOG -->
@@ -2488,7 +2669,7 @@
           <label><input type="radio" name="cleanupSpeed" value="safe" checked><span>Safe (recommended)</span></label>
           <label><input type="radio" name="cleanupSpeed" value="fast"><span>Fast</span></label>
         </div>
-        <p id="fastSpeedWarn" class="speed-warn" hidden>Fast mode uses shorter delays and may trigger temporary X rate limits.</p>
+        <p id="speedHint" class="speed-hint">Safe: steady pacing · Fast: higher rate-limit risk</p>
       </div>
 
       <div id="typedConfirmBox" class="typed-confirm" hidden>

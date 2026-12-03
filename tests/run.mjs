@@ -86,8 +86,8 @@ test('All DOM IDs and SVG symbols in sidepanel & history resolve', () => {
   checkRefs(historyHtml, historyJs, 'history');
 });
 
-test('Tab order matches X profile order (Tweets, Replies, Reposts, Media, Likes, Following)', () => {
-  const expected = ['tweets', 'replies', 'reposts', 'media', 'likes', 'unfollow'];
+test('Tab order matches X profile order (Tweets, Replies, Reposts, Media, Likes, Bookmarks, Following)', () => {
+  const expected = ['tweets', 'replies', 'reposts', 'media', 'likes', 'bookmarks', 'unfollow'];
   const htmlTabs = [...sidepanelHtml.matchAll(/id="tab-([^"]+)"/g)].map(m => m[1]);
   assert.deepEqual(htmlTabs, expected);
   const jsMatch = sidepanelJs.match(/const TYPES = \[([^\]]+)\]/);
@@ -179,6 +179,15 @@ test('Critical Issue #2 & v1.6.x guards are present in sidepanel.js', () => {
   assert.ok(sidepanelJs.includes("button[data-testid$=\"-unfollow\"]"), 'Missing Following -unfollow filter to exclude Who to follow');
   assert.ok(sidepanelJs.includes("scopeRoot = document.querySelector('[data-testid=\"primaryColumn\"]')"), 'Missing primaryColumn scoping');
   assert.ok(sidepanelJs.includes('fromStatus'), 'Missing /status/ authorHandle fallback');
+  assert.ok(sidepanelJs.includes('/i/bookmarks'), 'Missing /i/bookmarks navigation target');
+  assert.ok(sidepanelJs.includes('/(i\\/bookmarks|i\\/history)$/i'), 'Missing /i/history bookmarks route recognition');
+  assert.ok(sidepanelJs.includes('[data-testid="removeBookmark"]'), 'Missing removeBookmark selector');
+  assert.ok(historyJs.includes("unbookmark: 'Cleared bookmarks'"), 'Missing unbookmark label in history.js');
+  assert.ok(sidepanelJs.includes("'Recently bookmarked'"), 'Missing Recently bookmarked sort label for bookmarks');
+  assert.ok(sidepanelJs.includes('updateTabOverflow'), 'Missing tab overflow scroll/fade handler');
+  assert.ok(!sidepanelJs.includes('Reversible action'), 'Should not claim Reversible action in confirm sheet');
+  assert.ok(sidepanelJs.includes('renderActiveFilterChips'), 'Missing removable active filter chips renderer');
+  assert.ok(sidepanelHtml.includes('Filter before scanning'), 'Missing updated pre-scan title');
 
   const backgroundJs = read('src/background.js');
   assert.ok(!/setOptions\s*\(\s*\{[^}]*\btabId\b/.test(backgroundJs), 'background.js should keep Side Panel window-scoped (no tabId in setOptions)');

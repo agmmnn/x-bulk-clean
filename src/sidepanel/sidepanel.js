@@ -1,5 +1,5 @@
 const X_URL = /^https:\/\/(x\.com|twitter\.com)\//;
-const TYPES = ['tweets', 'replies', 'reposts', 'media', 'likes', 'unfollow'];
+const TYPES = ['tweets', 'replies', 'reposts', 'media', 'likes', 'bookmarks', 'unfollow'];
 const RENDER_BATCH = 120;
 const SESSION_KEY = 'xbcPanelSessionV2';
 
@@ -64,6 +64,7 @@ function typeNoun(type, count = 2) {
   const one = count === 1;
   if (type === 'unfollow') return one ? 'account' : 'accounts';
   if (type === 'likes') return one ? 'like' : 'likes';
+  if (type === 'bookmarks') return one ? 'bookmark' : 'bookmarks';
   if (type === 'reposts') return one ? 'repost' : 'reposts';
   if (type === 'replies') return one ? 'reply' : 'replies';
   if (type === 'media') {
@@ -77,18 +78,18 @@ function actionVerb(type, tense = 'imperative') {
   if (tense === 'past') {
     if (type === 'unfollow') return 'unfollowed';
     if (type === 'likes') return 'unliked';
-    if (type === 'reposts') return 'removed';
+    if (type === 'reposts' || type === 'bookmarks') return 'removed';
     return 'deleted';
   }
   if (tense === 'ing') {
     if (type === 'unfollow') return 'Unfollowing';
     if (type === 'likes') return 'Unliking';
-    if (type === 'reposts') return 'Removing';
+    if (type === 'reposts' || type === 'bookmarks') return 'Removing';
     return 'Deleting';
   }
   if (type === 'unfollow') return 'Unfollow';
   if (type === 'likes') return 'Unlike';
-  if (type === 'reposts') return 'Remove';
+  if (type === 'reposts' || type === 'bookmarks') return 'Remove';
   return 'Delete';
 }
 
@@ -667,11 +668,14 @@ async function ensurePreviewPage(type, scopeOverride = null) {
           : type === 'reposts' ? '/reposts'
             : type === 'unfollow' ? '/following'
               : '';
-  const target = `https://${domain}/${activeAccount.username}${path}`;
+  const target = type === 'bookmarks'
+    ? `https://${domain}/i/bookmarks`
+    : `https://${domain}/${activeAccount.username}${path}`;
   const current = type === 'media'
     ? (activeTab.url || '').replace(/#.*$/, '').replace(/\/$/, '')
     : (activeTab.url || '').replace(/[?#].*$/, '').replace(/\/$/, '');
   const alreadyOnLikes = type === 'likes' && /\/(i\/history\/likes|[^/]+\/likes)$/i.test(current);
+  const alreadyOnBookmarks = type === 'bookmarks' && /\/(i\/bookmarks|i\/history)$/i.test(current);
   let alreadyOnMediaPhotos = false;
   if (type === 'media' && mScope !== 'video' && new RegExp(`/${activeAccount.username}/media(\\?filter=photo)?$`, 'i').test(current)) {
     try {
@@ -682,7 +686,7 @@ async function ensurePreviewPage(type, scopeOverride = null) {
       alreadyOnMediaPhotos = !!hasTiles?.[0]?.result;
     } catch (_) {}
   }
-  if (current.toLowerCase() !== target.toLowerCase() && !alreadyOnLikes && !alreadyOnMediaPhotos) {
+  if (current.toLowerCase() !== target.toLowerCase() && !alreadyOnLikes && !alreadyOnBookmarks && !alreadyOnMediaPhotos) {
     const loaded = waitForTabLoad(activeTab.id);
     await chrome.tabs.update(activeTab.id, { url: target, active: true });
     await loaded;
@@ -1009,10 +1013,13 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
           if (!id || P.seen.has(id)) continue;
           const repost = !!article.querySelector('[data-testid="unretweet"]');
           const liked = !!article.querySelector('[data-testid="unlike"]');
-          const reply = (type === 'reposts' || type === 'likes' || type === 'media') ? false : isReply(article);
+          const bookmarked = !!article.querySelector('[data-testid="removeBookmark"]');
+          const reply = (type === 'reposts' || type === 'likes' || type === 'bookmarks' || type === 'media') ? false : isReply(article);
 
           if (type === 'likes') {
             if (!liked) continue;
+          } else if (type === 'bookmarks') {
+            if (!bookmarked) continue;
           } else if (type === 'reposts') {
             if (!repost) continue;
           } else if (type === 'media') {
@@ -1026,18 +1033,22 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
 
           const link = article.querySelector(`a[href*="/status/${id}"]`) || article.querySelector('a[href*="/status/"]');
           const tweetText = article.querySelector('[data-testid="tweetText"]')?.textContent || '';
+          const avatarEl = article.querySelector('[data-testid="Tweet-User-Avatar"] img[src], img[src*="profile_images"]');
+          const rawAvatar = avatarEl?.getAttribute('src') || avatarEl?.currentSrc || '';
+          const avatarUrl = rawAvatar && !rawAvatar.includes('default_profile') ? rawAvatar : '';
           const videoPoster = type === 'media'
             ? (article.querySelector('video')?.getAttribute('poster') || article.querySelector('[data-testid="videoPlayer"] img[src], [data-testid="tweetPhoto"] img[src]')?.currentSrc || '')
             : '';
           P.seen.add(id);
           P.items.push({
             id,
-            type: type === 'likes' ? 'like' : type === 'reposts' ? 'repost' : type === 'media' ? 'video' : reply ? 'reply' : type === 'replies' ? 'post' : 'tweet',
+            type: type === 'likes' ? 'like' : type === 'bookmarks' ? 'bookmark' : type === 'reposts' ? 'repost' : type === 'media' ? 'video' : reply ? 'reply' : type === 'replies' ? 'post' : 'tweet',
             classification: type === 'replies' ? (reply ? 'definite' : 'standalone') : type === 'media' ? 'video' : type,
             ...(type === 'media' ? { mediaKind: 'video', thumbUrl: videoPoster } : {}),
             text: tweetText,
             date: article.querySelector('time')?.getAttribute('datetime') || '',
             author: authorHandle(article) || me || '',
+            avatarUrl,
             replyingTo: reply ? extractReplyingTo(article) : '',
             url: link?.getAttribute('href') || '',
             likes: extractLikeCount(article),
@@ -1174,9 +1185,10 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     type === 'replies' ? 'deleteReplies'
       : type === 'media' ? 'deleteMedia'
         : type === 'likes' ? 'unlike'
-          : type === 'reposts' ? 'unrepost'
-            : type === 'unfollow' ? 'bulkUnfollow'
-              : 'delete';
+          : type === 'bookmarks' ? 'unbookmark'
+            : type === 'reposts' ? 'unrepost'
+              : type === 'unfollow' ? 'bulkUnfollow'
+                : 'delete';
 
   const filteredSelected = (selectedItems || []).filter(item => {
     if (type === 'unfollow' && protectedSet.has((item.username || item.id || '').toLowerCase())) return false;
@@ -1190,7 +1202,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     mode,
     type,
     totalTarget,
-    backup: { tweets: [], replies: [], media: [], unliked: [], unreposted: [], follows: [], unfollows: [] },
+    backup: { tweets: [], replies: [], media: [], unliked: [], unbookmarked: [], unreposted: [], follows: [], unfollows: [] },
     processed: new Set(),
     succeededIds: new Set(),
     failedItems: [],
@@ -1350,12 +1362,13 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     return false;
   };
 
-  const progressVerb = type === 'unfollow' ? 'unfollowed' : type === 'likes' ? 'unliked' : type === 'reposts' ? 'removed' : 'deleted';
+  const progressVerb = type === 'unfollow' ? 'unfollowed' : type === 'likes' ? 'unliked' : (type === 'reposts' || type === 'bookmarks') ? 'removed' : 'deleted';
   const counts = () => ({
     tweets: X.backup.tweets.length,
     replies: X.backup.replies.length,
     media: X.backup.media.length,
     unliked: X.backup.unliked.length,
+    unbookmarked: X.backup.unbookmarked.length,
     unreposted: X.backup.unreposted.length,
     follows: 0,
     unfollows: X.backup.unfollows.length
@@ -1368,7 +1381,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       X.failedItems = Array.from(selected.values()).filter(item => !X.succeededIds.has(item.id));
     }
     const completedAt = Date.now(), jobCounts = counts();
-    const total = jobCounts.tweets + jobCounts.replies + jobCounts.media + jobCounts.unliked + jobCounts.unreposted + jobCounts.unfollows;
+    const total = jobCounts.tweets + jobCounts.replies + jobCounts.media + jobCounts.unliked + jobCounts.unbookmarked + jobCounts.unreposted + jobCounts.unfollows;
     const status = /rate.?limit/i.test(reason || '') ? 'rate_limited' : /^Finished/i.test(reason || '') ? 'completed' : /Stopped by user/i.test(reason || '') ? 'stopped' : 'interrupted';
     const summary = {
       id: X.jobId, action, account,
@@ -1428,7 +1441,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     host.id = '__xbcJobOverlay';
     host.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647';
     const shadow = host.attachShadow({ mode: 'open' });
-    const verb = type === 'unfollow' ? 'Unfollowing' : type === 'likes' ? 'Unliking' : type === 'reposts' ? 'Removing' : 'Deleting';
+    const verb = type === 'unfollow' ? 'Unfollowing' : type === 'likes' ? 'Unliking' : (type === 'reposts' || type === 'bookmarks') ? 'Removing' : 'Deleting';
     const object = type === 'unfollow' ? 'accounts' : type;
     const title = isSelected ? `${verb} selected ${object}` : `${verb} all ${object}`;
     shadow.innerHTML = `<style>
@@ -1537,14 +1550,14 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         stopBtn.disabled = false;
       } else {
         const c = counts();
-        const total = c.tweets + c.replies + c.unliked + c.unreposted + c.unfollows;
+        const total = c.tweets + c.replies + c.media + c.unliked + c.unbookmarked + c.unreposted + c.unfollows;
         const eligible = (/^Finished/i.test(reason || '') && total >= 5) || (/Stopped by user/i.test(reason || '') && total >= 10);
         let promptStatus = null;
         if (eligible) {
           try { promptStatus = (await chrome.storage.local.get(['reviewPromptStatus'])).reviewPromptStatus || null; } catch {}
         }
         if (eligible && !promptStatus) {
-          const label = type === 'unfollow' ? 'Unfollowed' : type === 'likes' ? 'Cleared' : type === 'reposts' ? 'Removed' : 'Deleted';
+          const label = type === 'unfollow' ? 'Unfollowed' : (type === 'likes' || type === 'bookmarks') ? 'Cleared' : type === 'reposts' ? 'Removed' : 'Deleted';
           const noun = type === 'unfollow' ? 'accounts' : type;
           shadow.getElementById('jobReviewCopy').textContent = `${label} ${total.toLocaleString()} ${noun} for free. Saved you time?`;
           shadow.getElementById('jobReview').hidden = false;
@@ -1613,6 +1626,9 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           if (type === 'likes') {
             const control = article.querySelector('[data-testid="unlike"]');
             if (control) candidates.push({ article, id, control });
+          } else if (type === 'bookmarks') {
+            const control = article.querySelector('[data-testid="removeBookmark"]');
+            if (control) candidates.push({ article, id, control });
           } else if (type === 'reposts') {
             const control = article.querySelector('[data-testid="unretweet"]');
             if (control) candidates.push({ article, id, control });
@@ -1633,7 +1649,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       }
 
       let handled = 0;
-      const maxPerCycle = fast ? 5 : (type === 'likes' ? 4 : (type === 'media' && replyScope === 'photo' ? 2 : 3));
+      const maxPerCycle = fast ? 5 : ((type === 'likes' || type === 'bookmarks') ? 4 : (type === 'media' && replyScope === 'photo' ? 2 : 3));
       for (const { id, control, article, cell, href } of candidates) {
         if (!X.interval || X.paused) break;
         X.processed.add(id);
@@ -1643,6 +1659,14 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           control.click();
           if (await stopIfIssue(stepDelay(480))) break;
           X.backup.unliked.push({ id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || '', url: snap?.url || '', action: 'unliked', actionAt: new Date().toISOString() });
+          X.succeededIds.add(id);
+          X.successCount++;
+          updateOverlay();
+          await sleep(stepDelay(550));
+        } else if (type === 'bookmarks') {
+          control.click();
+          if (await stopIfIssue(stepDelay(480))) break;
+          X.backup.unbookmarked.push({ id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || '', url: snap?.url || '', action: 'unbookmarked', actionAt: new Date().toISOString() });
           X.succeededIds.add(id);
           X.successCount++;
           updateOverlay();
@@ -1818,7 +1842,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         await stop(`Finished — ${X.successCount} ${progressVerb}`);
         return;
       }
-      if (candidates.length <= handled && !cleanupWaitingInit) window.scrollBy(0, Math.max(520, window.innerHeight * 0.75));
+      if (candidates.length <= handled && !(type === 'bookmarks' && handled > 0) && !cleanupWaitingInit) window.scrollBy(0, Math.max(520, window.innerHeight * 0.75));
     } finally {
       X.busy = false;
     }
@@ -1854,9 +1878,24 @@ function updateTabWarning() {
   }
 }
 
+function updateTabOverflow() {
+  const list = $('categoryTabs');
+  const wrap = $('categoryTabsWrap');
+  if (!list || !wrap || wrap.hidden) return;
+  const left = list.scrollLeft > 4;
+  const right = list.scrollLeft + list.clientWidth < list.scrollWidth - 4;
+  wrap.dataset.overflowLeft = left ? 'true' : 'false';
+  wrap.dataset.overflowRight = right ? 'true' : 'false';
+  const leftBtn = $('tabsScrollLeft');
+  const rightBtn = $('tabsScrollRight');
+  if (leftBtn) leftBtn.hidden = !left;
+  if (rightBtn) rightBtn.hidden = !right;
+}
+
 function sortOptionsForType() {
   if (isFollowingType()) return [['newest', 'Default order'], ['az', 'A – Z'], ['notback', 'Not following back']];
   if (isPhotoMediaView()) return [['newest', 'Default order']];
+  if (currentType === 'bookmarks') return [['recent', 'Recently bookmarked'], ['newest', 'Newest tweets'], ['oldest', 'Oldest tweets'], ['likes', 'Most liked']];
   return [['newest', 'Newest'], ['oldest', 'Oldest'], ['likes', 'Most liked']];
 }
 
@@ -1898,6 +1937,7 @@ function syncToolbarForType() {
   $('followingChips').hidden = !isFollow;
   $('postFilterFields').hidden = isFollow || isPhotoGrid;
   $('followingFilterFields').hidden = !isFollow;
+  $('filterDateNote').hidden = currentType !== 'bookmarks';
   $('filterToggle').hidden = isPhotoGrid;
   if (isPhotoGrid) {
     $('filterDrawer').hidden = true;
@@ -1920,18 +1960,19 @@ function syncIdleViewForType() {
   $('mediaScope').hidden = !isMedia;
   $('prescanBox').hidden = isPhotoGrid;
   $('prescanDateChips').hidden = isFollow || isPhotoGrid;
+  $('prescanDateNote').hidden = type !== 'bookmarks';
   $('prescanKeyword').placeholder = isFollow ? 'Name, @handle, or bio…' : 'Keyword or @author…';
 
   const noun = typeNoun(type, 2);
   $('startScan').textContent = `Scan ${type === 'unfollow' ? 'following' : noun}`;
 
   const bulkBtn = $('startBulkAll');
-  bulkBtn.classList.toggle('reversible', !isPermanentType(type));
   bulkBtn.textContent =
     type === 'unfollow' ? 'Unfollow all without preview…'
       : type === 'likes' ? 'Clear likes without preview…'
-        : type === 'reposts' ? 'Remove reposts without preview…'
-          : `Delete ${noun} without preview…`;
+        : type === 'bookmarks' ? 'Clear bookmarks without preview…'
+          : type === 'reposts' ? 'Remove reposts without preview…'
+            : `Delete ${noun} without preview…`;
 
   const cache = currentCache(type);
   const hasCached = cache.items.length > 0 && !!cache.scannedAt;
@@ -1956,6 +1997,7 @@ function syncIdleViewForType() {
         ? 'Scan your video posts to preview thumbnails and choose which videos to delete.'
         : 'Scan your photo grid to preview thumbnails and delete selected photo posts in place.',
       likes: 'Scan your likes to search by keyword or date and unlike selected posts.',
+      bookmarks: 'Scan your bookmarks to filter by keyword or date and remove selected saved posts.',
       reposts: 'Scan your reposts tab to review reposts and undo only the ones you choose.',
       unfollow: 'Scan your following list to find one-way follows and protect favorites before unfollowing.'
     };
@@ -1967,11 +2009,11 @@ function openSettings(scrollToId = null) {
   settingsOpen = true;
   $('openSettingsBtn').classList.add('active');
   $('settingsNewDot').hidden = true;
-  const ver = chrome.runtime.getManifest?.().version || '1.6.1';
+  const ver = chrome.runtime.getManifest?.().version || '1.7.0';
   chrome.storage.local.set({ lastSeenSettingsVersion: ver }).catch(() => {});
   $('headerBrand').hidden = true;
   $('settingsBackBtn').hidden = false;
-  $('categoryTabs').hidden = true;
+  $('categoryTabsWrap').hidden = true;
   $('otherTabWarning').hidden = true;
   $('statusBar').hidden = true;
   $('reviewToolbar').hidden = true;
@@ -1999,9 +2041,10 @@ function closeSettings() {
   $('headerBrand').hidden = false;
   $('settingsBackBtn').hidden = true;
   $('settingsView').hidden = true;
-  $('categoryTabs').hidden = false;
+  $('categoryTabsWrap').hidden = false;
   $('noAccountEmpty').hidden = !!activeAccount?.username;
   setView(viewMode);
+  requestAnimationFrame(updateTabOverflow);
 }
 
 function setView(nextMode) {
@@ -2030,16 +2073,20 @@ function setView(nextMode) {
 
 function selectCategoryTab(type, focusTab = false) {
   currentType = TYPES.includes(type) ? type : 'tweets';
+  const defaultOpts = sortOptionsForType();
+  currentSort = defaultOpts[0][0];
   const tabs = Array.from(document.querySelectorAll('#categoryTabs [role="tab"]'));
   for (const tab of tabs) {
     const active = tab.dataset.type === currentType;
     tab.setAttribute('aria-selected', active ? 'true' : 'false');
     tab.tabIndex = active ? 0 : -1;
     if (active) {
-      tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      tab.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
       if (focusTab) tab.focus();
     }
   }
+  requestAnimationFrame(updateTabOverflow);
+  setTimeout(updateTabOverflow, 260);
   lastClickedIndex = null;
   $('scrollBody').scrollTop = 0;
 
@@ -2194,18 +2241,43 @@ function renderCachedStatusBar(cache) {
 
 // === Filtering, Sorting & Virtualized List ===
 
+function localIsoDate(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function applyDatePreset(preset) {
+  datePreset = preset || 'all';
+  const now = Date.now();
+  if (datePreset === '30d') {
+    $('dateFrom').value = localIsoDate(now - 30 * 86400000);
+    $('dateTo').value = '';
+  } else if (datePreset === '90d') {
+    $('dateFrom').value = localIsoDate(now - 90 * 86400000);
+    $('dateTo').value = '';
+  } else if (datePreset === 'older1y') {
+    $('dateFrom').value = '';
+    $('dateTo').value = localIsoDate(now - 365 * 86400000);
+  } else {
+    datePreset = 'all';
+    $('dateFrom').value = '';
+    $('dateTo').value = '';
+  }
+  document.querySelectorAll('#postChips .chip').forEach(c => c.setAttribute('aria-pressed', c.dataset.preset === datePreset ? 'true' : 'false'));
+}
+
 function resetFilters() {
-  datePreset = 'all';
+  applyDatePreset('all');
   filterNotFollowingBack = false;
   filterNoAvatar = false;
   $('resultSearch').value = '';
-  $('dateFrom').value = '';
-  $('dateTo').value = '';
   $('minLikes').value = '';
   $('filterMediaOnly').checked = false;
   $('filterHasLinks').checked = false;
   $('filterHideProtected').checked = false;
-  document.querySelectorAll('#postChips .chip').forEach(c => c.setAttribute('aria-pressed', c.dataset.preset === 'all' ? 'true' : 'false'));
   $('chipNotFollowingBack').setAttribute('aria-pressed', 'false');
   $('chipNoAvatar').setAttribute('aria-pressed', 'false');
 }
@@ -2217,7 +2289,7 @@ function countActiveFilters() {
     if (filterNoAvatar) c++;
     if ($('filterHideProtected').checked) c++;
   } else {
-    if (datePreset !== 'all' || $('dateFrom').value || $('dateTo').value) c++;
+    if ($('dateFrom').value || $('dateTo').value) c++;
     if ($('minLikes').value.trim() !== '' && Number($('minLikes').value) > 0) c++;
     if ($('filterMediaOnly').checked) c++;
     if ($('filterHasLinks').checked) c++;
@@ -2227,14 +2299,63 @@ function countActiveFilters() {
 
 function resolveDateRange() {
   if (isFollowingType()) return { from: null, to: null };
-  const customFrom = $('dateFrom').value ? new Date(`${$('dateFrom').value}T00:00:00`).getTime() : null;
-  const customTo = $('dateTo').value ? new Date(`${$('dateTo').value}T23:59:59`).getTime() : null;
-  if (customFrom || customTo) return { from: customFrom, to: customTo };
-  const now = Date.now();
-  if (datePreset === '30d') return { from: now - 30 * 86400000, to: null };
-  if (datePreset === '90d') return { from: now - 90 * 86400000, to: null };
-  if (datePreset === 'older1y') return { from: null, to: now - 365 * 86400000 };
-  return { from: null, to: null };
+  const from = $('dateFrom').value ? new Date(`${$('dateFrom').value}T00:00:00`).getTime() : null;
+  const to = $('dateTo').value ? new Date(`${$('dateTo').value}T23:59:59`).getTime() : null;
+  return { from, to };
+}
+
+function renderActiveFilterChips() {
+  const row = $('activeFiltersRow');
+  if (!row) return;
+  row.replaceChildren();
+  if (isPhotoMediaView()) { row.hidden = true; return; }
+
+  const chips = [];
+  if (isFollowingType()) {
+    if (filterNotFollowingBack) chips.push({ label: "Doesn't follow back", clear: () => { filterNotFollowingBack = false; $('chipNotFollowingBack').setAttribute('aria-pressed', 'false'); } });
+    if (filterNoAvatar) chips.push({ label: 'No profile photo', clear: () => { filterNoAvatar = false; $('chipNoAvatar').setAttribute('aria-pressed', 'false'); } });
+    if ($('filterHideProtected').checked) chips.push({ label: 'Hide protected', clear: () => { $('filterHideProtected').checked = false; } });
+  } else {
+    const df = $('dateFrom').value;
+    const dt = $('dateTo').value;
+    if (df || dt) {
+      let label = '';
+      if (datePreset === '30d') label = 'Last 30d';
+      else if (datePreset === '90d') label = 'Last 90d';
+      else if (datePreset === 'older1y') label = 'Older than 1y';
+      else if (df && dt) label = `${formatItemDate(`${df}T12:00:00`)} – ${formatItemDate(`${dt}T12:00:00`)}`;
+      else if (df) label = `From ${formatItemDate(`${df}T12:00:00`)}`;
+      else label = `Before ${formatItemDate(`${dt}T12:00:00`)}`;
+      chips.push({ label, clear: () => applyDatePreset('all') });
+    }
+    const minRaw = $('minLikes').value.trim();
+    if (minRaw !== '' && Number(minRaw) > 0) {
+      chips.push({ label: `♥ ≥${Number(minRaw).toLocaleString()}`, clear: () => { $('minLikes').value = ''; } });
+    }
+    if ($('filterMediaOnly').checked) chips.push({ label: 'Media only', clear: () => { $('filterMediaOnly').checked = false; } });
+    if ($('filterHasLinks').checked) chips.push({ label: 'Has links', clear: () => { $('filterHasLinks').checked = false; } });
+  }
+
+  for (const ch of chips) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'active-filter-chip';
+    btn.setAttribute('aria-label', `Remove filter ${ch.label}`);
+    const lbl = document.createElement('span');
+    lbl.textContent = ch.label;
+    const x = document.createElement('span');
+    x.className = 'chip-x';
+    x.setAttribute('aria-hidden', 'true');
+    x.textContent = '✕';
+    btn.append(lbl, x);
+    btn.addEventListener('click', () => {
+      ch.clear();
+      $('scrollBody').scrollTop = 0;
+      refreshList();
+    });
+    row.appendChild(btn);
+  }
+  row.hidden = chips.length === 0;
 }
 
 function computeFilteredAndSorted() {
@@ -2280,7 +2401,9 @@ function computeFilteredAndSorted() {
     if (sort === 'az') list.sort((a, b) => (a.displayName || a.username || '').localeCompare(b.displayName || b.username || ''));
     else if (sort === 'notback') list.sort((a, b) => Number(!!a.followsYou) - Number(!!b.followsYou));
   } else if (!isPhotoMediaView()) {
-    if (sort === 'oldest') list.sort((a, b) => (new Date(a.date || 0).getTime()) - (new Date(b.date || 0).getTime()));
+    if (sort === 'recent') {
+      // Preserve X's bookmark order (most recently bookmarked first)
+    } else if (sort === 'oldest') list.sort((a, b) => (new Date(a.date || 0).getTime()) - (new Date(b.date || 0).getTime()));
     else if (sort === 'likes') list.sort((a, b) => (b.likes || 0) - (a.likes || 0));
     else list.sort((a, b) => (new Date(b.date || 0).getTime()) - (new Date(a.date || 0).getTime()));
   }
@@ -2304,6 +2427,8 @@ function updateSelectionUI() {
   cb.checked = filteredSelectable.length > 0 && filteredSelected === filteredSelectable.length;
   cb.indeterminate = filteredSelected > 0 && filteredSelected < filteredSelectable.length;
   $('selectAllLabel').textContent = `${selectedTotal.toLocaleString()} of ${cachedFiltered.length.toLocaleString()}`;
+  const tipEl = $('selectionTip');
+  if (tipEl) tipEl.hidden = selectedTotal !== 1 || cachedFiltered.length < 2;
 
   const protEl = $('protectedCounter');
   if (isFollowingType()) {
@@ -2315,7 +2440,7 @@ function updateSelectionUI() {
   }
 
   const cta = $('actionCta');
-  cta.dataset.tone = isPermanentType() ? 'danger' : 'reversible';
+  cta.dataset.tone = 'danger';
   cta.disabled = !selectedTotal || cleanupRunning;
   cta.textContent = destructiveLabel(selectedTotal);
 
@@ -2324,6 +2449,7 @@ function updateSelectionUI() {
   badge.textContent = String(fCount);
   badge.hidden = !fCount;
   $('filterToggle').classList.toggle('active', fCount > 0);
+  renderActiveFilterChips();
 }
 
 function toggleItemSelection(item, index, shiftKey) {
@@ -2422,6 +2548,22 @@ function createRowElement(item, index) {
       thumb.appendChild(play);
     }
     card.appendChild(thumb);
+  } else {
+    const av = document.createElement('div');
+    av.className = 'row-avatar post-avatar';
+    const fallbackLetters = (item.author || activeAccount?.username || '?').slice(0, 2);
+    if (item.avatarUrl) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.src = item.avatarUrl;
+      img.addEventListener('error', () => { img.remove(); av.textContent = fallbackLetters; });
+      av.appendChild(img);
+    } else {
+      av.textContent = fallbackLetters;
+    }
+    card.appendChild(av);
   }
 
   const body = document.createElement('div');
@@ -2469,6 +2611,26 @@ function createRowElement(item, index) {
     }
     if (meta.childNodes.length) body.appendChild(meta);
   } else {
+    const authorName = item.author || activeAccount?.username || '';
+    const dateStr = formatItemDate(item.date);
+    if (!isMediaItem && (authorName || dateStr)) {
+      const byline = document.createElement('div');
+      byline.className = 'row-byline';
+      if (authorName) {
+        const auth = document.createElement('span');
+        auth.className = 'row-author';
+        auth.textContent = `@${authorName}`;
+        byline.appendChild(auth);
+      }
+      if (dateStr) {
+        if (authorName) byline.append(document.createTextNode('·'));
+        const dt = document.createElement('span');
+        dt.textContent = dateStr;
+        byline.appendChild(dt);
+      }
+      body.appendChild(byline);
+    }
+
     const text = document.createElement('div');
     text.className = 'row-text';
     text.textContent = item.text || (item.mediaKind === 'photo' ? 'Photo post' : item.mediaKind === 'video' ? 'Video post' : '(No text content)');
@@ -2476,21 +2638,18 @@ function createRowElement(item, index) {
 
     const meta = document.createElement('div');
     meta.className = 'row-meta';
-    const dateStr = formatItemDate(item.date);
     const contextStr = item.type === 'reply'
       ? (item.replyingTo ? `Replying to ${item.replyingTo}` : 'Reply')
-      : item.type === 'like' && item.author
-        ? `@${item.author}`
-        : item.mediaKind === 'photo'
-          ? `Photo · #${String(item.id || '').slice(-6)}`
-          : item.mediaKind === 'video'
-            ? 'Video'
-            : item.type;
-    meta.append(document.createTextNode([dateStr, contextStr].filter(Boolean).join(' · ')));
+      : item.mediaKind === 'photo'
+        ? [dateStr, `Photo · #${String(item.id || '').slice(-6)}`].filter(Boolean).join(' · ')
+        : item.mediaKind === 'video'
+          ? [dateStr, 'Video'].filter(Boolean).join(' · ')
+          : '';
+    if (contextStr) meta.append(document.createTextNode(contextStr));
 
     if (item.likes > 0 || $('minLikes').value !== '') {
       const lk = document.createElement('span');
-      lk.className = 'pill likes-pill';
+      lk.className = 'row-likes';
       lk.textContent = `♥ ${(item.likes || 0).toLocaleString()}`;
       meta.appendChild(lk);
     }
@@ -2500,7 +2659,7 @@ function createRowElement(item, index) {
       md.textContent = 'Media';
       meta.appendChild(md);
     }
-    body.appendChild(meta);
+    if (meta.childNodes.length) body.appendChild(meta);
   }
 
   card.appendChild(body);
@@ -2619,10 +2778,7 @@ async function startScan() {
   const preKw = $('prescanKeyword').value.trim();
   if (preKw && !(type === 'media' && scope === 'photo')) $('resultSearch').value = preKw;
   if (!isFollowingType(type) && !(type === 'media' && scope === 'photo') && preDatePreset !== 'all') {
-    datePreset = preDatePreset;
-    document.querySelectorAll('#postChips .chip').forEach(c => {
-      c.setAttribute('aria-pressed', c.dataset.preset === datePreset ? 'true' : 'false');
-    });
+    applyDatePreset(preDatePreset);
   }
 
   await ensurePreviewPage(type, type === 'media' ? scope : null);
@@ -2978,6 +3134,7 @@ async function downloadLastJobCsv() {
   (job.backup.replies || []).forEach(i => addPost('Deleted reply', i));
   (job.backup.media || []).forEach(i => addPost(i.mediaKind === 'video' ? 'Deleted video' : 'Deleted photo', i));
   (job.backup.unliked || []).forEach(i => addPost('Unliked post', i));
+  (job.backup.unbookmarked || []).forEach(i => addPost('Removed bookmark', i));
   (job.backup.unreposted || []).forEach(i => addPost('Removed repost', i));
   (job.backup.unfollows || []).forEach(i => addUser('Unfollowed', i));
   const csv = rows.map(r => r.map(csvEscape).join(',')).join('\n');
@@ -3000,6 +3157,16 @@ function syncSheetConfirmButton() {
   $('sheetConfirm').disabled = ($('deleteConfirmInput').value || '').trim() !== 'DELETE';
 }
 
+function syncSpeedHint() {
+  const hint = $('speedHint');
+  if (!hint) return;
+  const isFast = selectedSpeed() === 'fast';
+  hint.classList.toggle('warn', isFast);
+  hint.textContent = isFast
+    ? 'Fast uses shorter delays — higher X rate-limit risk.'
+    : 'Safe: steady pacing · Fast: higher rate-limit risk';
+}
+
 function openConfirmSheet(mode) {
   sheetMode = mode;
   const type = mode === 'retry' && lastDoneResult ? lastDoneResult.type : currentType;
@@ -3008,18 +3175,18 @@ function openConfirmSheet(mode) {
   $('sheetBackupCheck').checked = defaultAutoCsv;
   const speedRadio = document.querySelector(`input[name="cleanupSpeed"][value="${defaultCleanupSpeed}"]`);
   if (speedRadio) speedRadio.checked = true;
-  $('fastSpeedWarn').hidden = defaultCleanupSpeed !== 'fast';
+  syncSpeedHint();
 
   const confirmBtn = $('sheetConfirm');
-  confirmBtn.dataset.tone = perm ? 'danger' : 'reversible';
+  confirmBtn.dataset.tone = 'danger';
   $('sheetAccount').textContent = `@${activeAccount?.username || 'unknown'}`;
 
   if (mode === 'bulkAll') {
     requireTypedDelete = true;
     $('sheetTitle').textContent = `${actionVerb(type)} all ${typeNoun(type, 2)}?`;
     $('sheetDesc').textContent = perm
-      ? 'Permanent action: scrolls your profile and deletes items without preview.'
-      : 'Reversible action: scrolls your list and removes items without preview.';
+      ? 'Permanent deletion — scrolls your profile and deletes items without preview. Deleted posts cannot be restored from X.'
+      : 'Scrolls your list and removes items without preview. X has no bulk undo — scan first if you want a CSV backup.';
     $('sheetCount').textContent = `All ${typeNoun(type, 2)}`;
     $('sheetBackupOption').hidden = true;
     $('typedConfirmBox').hidden = false;
@@ -3039,8 +3206,10 @@ function openConfirmSheet(mode) {
 
   $('sheetTitle').textContent = `${destructiveLabel(targetItems.length, type)}?`;
   $('sheetDesc').textContent = perm
-    ? 'Permanent deletion — deleted posts cannot be restored from X.'
-    : 'Reversible action — you can re-follow, re-like, or repost these later.';
+    ? 'Permanent deletion — deleted posts cannot be restored from X. Your CSV backup keeps a local copy.'
+    : isFollowingType(type)
+      ? 'X has no bulk undo. Your CSV backup saves profile links so you can re-follow accounts manually if needed.'
+      : 'X has no bulk undo. Your CSV backup saves post links so you can re-add items manually if needed.';
   $('sheetCount').textContent = `${targetItems.length.toLocaleString()} ${typeNoun(type, targetItems.length)}`;
   $('sheetBackupOption').hidden = false;
   $('typedConfirmBox').hidden = !requireTypedDelete;
@@ -3092,9 +3261,10 @@ async function startConfirmedCleanup() {
     type === 'replies' ? 'deleteReplies'
       : type === 'media' ? 'deleteMedia'
         : type === 'likes' ? 'unlike'
-          : type === 'reposts' ? 'unrepost'
-            : type === 'unfollow' ? 'bulkUnfollow'
-              : 'delete';
+          : type === 'bookmarks' ? 'unbookmark'
+            : type === 'reposts' ? 'unrepost'
+              : type === 'unfollow' ? 'bulkUnfollow'
+                : 'delete';
   await chrome.storage.local.set({ activeAction: action, activeTabId: activeTab.id, startTime: Date.now() });
 
   const res = await executeInTab(runCleanupWorker, [
@@ -3199,7 +3369,7 @@ async function initialize() {
   const defSpeedRadio = document.querySelector(`input[name="defaultSpeed"][value="${defaultCleanupSpeed}"]`);
   if (defSpeedRadio) defSpeedRadio.checked = true;
 
-  const currentVer = chrome.runtime.getManifest?.().version || '1.6.1';
+  const currentVer = chrome.runtime.getManifest?.().version || '1.7.0';
   const hasNewSettings = settings.lastSeenSettingsVersion !== currentVer;
   const hasNewChangelog = settings.lastSeenChangelogVersion !== currentVer;
   $('settingsNewDot').hidden = !hasNewSettings;
@@ -3285,7 +3455,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('reviewBanner').hidden = true;
   });
   $('settingsChangelogLink').addEventListener('click', () => {
-    const ver = chrome.runtime.getManifest?.().version || '1.6.1';
+    const ver = chrome.runtime.getManifest?.().version || '1.7.0';
     chrome.storage.local.set({ lastSeenChangelogVersion: ver, lastSeenSettingsVersion: ver });
     $('changelogNewPill').hidden = true;
     $('settingsNewDot').hidden = true;
@@ -3328,6 +3498,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const target = cleanupRunning ? cleanupType : activeScanType;
     if (target) selectCategoryTab(target);
   });
+
+  // Tab bar overflow scroll buttons & observers
+  const tabListEl = $('categoryTabs');
+  $('tabsScrollLeft').addEventListener('click', () => tabListEl.scrollBy({ left: -140, behavior: 'smooth' }));
+  $('tabsScrollRight').addEventListener('click', () => tabListEl.scrollBy({ left: 140, behavior: 'smooth' }));
+  tabListEl.addEventListener('scroll', updateTabOverflow, { passive: true });
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(updateTabOverflow).observe(tabListEl);
+  window.addEventListener('resize', updateTabOverflow, { passive: true });
+  requestAnimationFrame(updateTabOverflow);
 
   // Idle controls
   document.querySelectorAll('input[name="replyScope"]').forEach(r => r.addEventListener('change', syncIdleViewForType));
@@ -3406,18 +3585,24 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Filters
+  const closeFilterDrawer = () => {
+    $('filterDrawer').hidden = true;
+    $('filterToggle').setAttribute('aria-expanded', 'false');
+  };
   $('filterToggle').addEventListener('click', () => {
     const drawer = $('filterDrawer');
     const open = drawer.hidden;
     drawer.hidden = !open;
     $('filterToggle').setAttribute('aria-expanded', open ? 'true' : 'false');
   });
+  $('applyFilters').addEventListener('click', () => {
+    closeFilterDrawer();
+    $('scrollBody').scrollTop = 0;
+    refreshList();
+  });
   document.querySelectorAll('#postChips .chip').forEach(chip => {
     chip.addEventListener('click', () => {
-      datePreset = chip.dataset.preset;
-      $('dateFrom').value = '';
-      $('dateTo').value = '';
-      document.querySelectorAll('#postChips .chip').forEach(c => c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'));
+      applyDatePreset(chip.dataset.preset);
       $('scrollBody').scrollTop = 0;
       refreshList();
     });
@@ -3436,10 +3621,9 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   ['dateFrom', 'dateTo'].forEach(id => {
     $(id).addEventListener('input', () => {
-      if ($('dateFrom').value || $('dateTo').value) {
-        datePreset = 'custom';
-        document.querySelectorAll('#postChips .chip').forEach(c => c.setAttribute('aria-pressed', 'false'));
-      }
+      const hasCustom = !!($('dateFrom').value || $('dateTo').value);
+      datePreset = hasCustom ? 'custom' : 'all';
+      document.querySelectorAll('#postChips .chip').forEach(c => c.setAttribute('aria-pressed', !hasCustom && c.dataset.preset === 'all' ? 'true' : 'false'));
       refreshList();
     });
   });
@@ -3483,7 +3667,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Bottom bar & Bottom sheet confirmation
   $('actionCta').addEventListener('click', () => openConfirmSheet('selected'));
   document.querySelectorAll('input[name="cleanupSpeed"]').forEach(r => {
-    r.addEventListener('change', () => { $('fastSpeedWarn').hidden = selectedSpeed() !== 'fast'; });
+    r.addEventListener('change', syncSpeedHint);
   });
   $('deleteConfirmInput').addEventListener('input', syncSheetConfirmButton);
   $('sheetCancel').addEventListener('click', () => $('confirmSheet').close('cancel'));
