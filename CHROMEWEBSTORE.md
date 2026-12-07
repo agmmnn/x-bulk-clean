@@ -144,6 +144,7 @@ X Bulk Clean Contributors
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 1.7.1 | 2026-12-07 | Selected items are now removed directly instead of by clicking through menus, added scanning and deletion of Tweets & Replies in X's new web layout, and clear messages for features not yet supported there. | Pending |
 | 1.7.0 | 2026-12-03 | Added Bookmarks tab (`/i/bookmarks` & `/i/history`), tab bar overflow arrows/fades, unified date filters with removable active filter chips, post row avatars & `@author` bylines, unified primary/destructive color hierarchy, and honest confirmation copy. | Released |
 | 1.6.1 | 2026-11-29 | Fixed tab-load navigation race ("tab closed" false alert), all-viewport Media photo deletion, premature 0-result scans while X is still loading, and kept the Side Panel persistent across tab switches. | Released |
 | 1.6.0 | 2026-11-27 | Added dedicated Media tab (Photos & Videos with visual thumbnails), full language-independent X support, reliable account detection with auto-retry and Check again button, `/reposts` & `/i/history/likes` support, and Following scan & UI fixes. | Released |

@@ -1,6 +1,15 @@
 # Changelog 📋
 
-All notable changes are documented here. Releases before `1.4.0` are not reconstructed in detail.
+## [1.7.1] - 2026-12-07 ✨
+
+### Added 🚀
+
+- ⚡ **Faster, sturdier cleanup**: Selected items are now removed directly instead of by clicking through menus, so cleanup keeps working when X changes its design.
+- 🆕 **X's new layout support**: Tweets and Replies can be scanned and deleted in X's redesigned web app. Replies aren't marked there, so review the Replies list before deleting.
+
+### Fixed 🐛
+
+- 🛑 Features not yet supported in X's new layout now show a clear message instead of silently finding nothing.
 
 ## [1.7.0] - 2026-12-03 ✨
 

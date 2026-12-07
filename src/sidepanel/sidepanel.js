@@ -23,7 +23,7 @@ let profileMetaCache = {};
 let settingsOpen = false;
 let accountRetryTimer = null;
 let accountRetryIndex = 0;
-let lastDetectStatus = null; // null | 'loading' | 'logged_out' | 'error'
+let lastDetectStatus = null; // null | 'loading' | 'logged_out' | 'error' | 'new_layout'
 let defaultAutoCsv = true;
 let defaultCleanupSpeed = 'safe';
 let currentSort = 'newest';
@@ -49,6 +49,13 @@ let cachedFiltered = [];
 let sheetMode = 'selected'; // 'selected' | 'bulkAll' | 'retry'
 let requireTypedDelete = false;
 let lastDoneResult = null; // { jobId, type, succeeded, failedItems, backup }
+
+// X is rolling out a new web app (x-web) without the data-testid markup this
+// extension relies on. Tweets/Replies can be scanned there, and selected items are
+// cleaned up through X's web API, which doesn't depend on the page markup.
+const NEW_LAYOUT_ISSUES_URL = 'https://github.com/agmmnn/x-bulk-clean/issues';
+const NEW_LAYOUT_ACCOUNT_MSG = `X is showing this tab in its new layout, and X Bulk Clean can't read your account from it yet. Support is in progress. Please report it at ${NEW_LAYOUT_ISSUES_URL}.`;
+const NEW_LAYOUT_REPLIES_NOTE = "Scanned in X's new layout, where replies aren't marked. This list includes all your posts from that page, so review it before deleting.";
 
 const isPermanentType = (type = currentType) => type === 'tweets' || type === 'replies' || type === 'media';
 const isFollowingType = (type = currentType) => type === 'unfollow';
@@ -266,7 +273,8 @@ async function waitForPrimaryColumn(tabId, timeoutMs = 7000) {
     try {
       const res = await chrome.scripting.executeScript({
         target: { tabId },
-        func: () => document.readyState === 'complete' && !!document.querySelector('[data-testid="primaryColumn"]')
+        // `main article` covers X's new (x-web) layout, which has no data-testid attributes.
+        func: () => document.readyState === 'complete' && !!document.querySelector('[data-testid="primaryColumn"], main article')
       });
       if (res?.[0]?.result) return true;
     } catch (_) {}
@@ -385,21 +393,36 @@ async function detectAccount(tab) {
         const composerRoot = document.querySelector('[data-testid="primaryColumn"] [data-testid="tweetTextarea_0"]')?.closest('[data-testid="cellInnerDiv"], form, div[role="region"]');
         const composerAvatarHandle = extractAvatarTestIdHandle(composerRoot);
 
+        // X's new (x-web) layout: Tailwind markup, no data-testid attributes.
+        const xWebScripts = Array.from(document.scripts).map(s => s.src || '').filter(src => /\/x-web\/x-web\/entry-client/.test(src));
+        const isNewLayout = !document.querySelector('[data-testid="primaryColumn"], article[data-testid="tweet"]')
+          && (xWebScripts.length > 0 || !!document.querySelector('main article'));
+        const newLayoutLoggedOut = xWebScripts.some(src => /logged-out/.test(src));
+        let newLayoutHandle = null;
+        if (isNewLayout && !newLayoutLoggedOut) {
+          // Best effort: the signed-in avatar in the nav/header uses alt="@handle".
+          const navAvatar = document.querySelector('nav img[alt^="@"], header img[alt^="@"], aside img[alt^="@"]');
+          const h = (navAvatar?.getAttribute('alt') || '').slice(1);
+          if (/^[A-Za-z0-9_]{1,15}$/.test(h)) newLayoutHandle = h;
+        }
+
         const domUsername =
           (/^[A-Za-z0-9_]{1,15}$/.test(hrefHandle) && !reserved.test(hrefHandle)) ? hrefHandle
             : switcherAvatarHandle
               || dashAvatarHandle
               || textHandle
               || composerAvatarHandle
+              || newLayoutHandle
               || null;
 
-        const hasLoginPrompt = !!document.querySelector('[data-testid="loginButton"], a[href="/i/flow/login"]');
+        const hasLoginPrompt = newLayoutLoggedOut || !!document.querySelector('[data-testid="loginButton"], a[href="/i/flow/login"]');
         const stateUser = readInitialStateUser();
         const stateMatchesDom = stateUser && (!domUsername || stateUser.screen_name.toLowerCase() === domUsername.toLowerCase());
 
         const username = domUsername || (!hasLoginPrompt && stateUser?.screen_name ? stateUser.screen_name : null);
         if (!username) {
-          const hasNav = !!document.querySelector('nav[role="navigation"], [data-testid="primaryColumn"], [data-testid="BottomBar"]');
+          if (isNewLayout && !hasLoginPrompt) return { _status: 'new_layout' };
+          const hasNav =!!document.querySelector('nav[role="navigation"], [data-testid="primaryColumn"], [data-testid="BottomBar"]');
           return { _status: (!hasLoginPrompt && !hasNav) ? 'loading' : 'logged_out' };
         }
 
@@ -559,14 +582,15 @@ function renderAccount(accountResult, hasXTab = false) {
 
   if (ready) {
     clearAccountRetry();
-  } else if (hasXTab && (lastDetectStatus === 'loading' || lastDetectStatus === 'logged_out')) {
+  } else if (hasXTab && (lastDetectStatus === 'loading' || lastDetectStatus === 'logged_out' || lastDetectStatus === 'new_layout')) {
     scheduleAccountRetry();
   }
 
   $('signedOutStrip').textContent =
     lastDetectStatus === 'loading' ? 'Waiting for X to load…'
       : lastDetectStatus === 'error' ? 'Cannot access X tab'
-        : 'Not signed in';
+        : lastDetectStatus === 'new_layout' ? "X's new layout detected"
+          : 'Not signed in';
   $('accountIssuePill').hidden = true;
   $('profileOnlineDot').style.background = '';
 
@@ -608,6 +632,9 @@ function renderAccount(accountResult, hasXTab = false) {
     if (lastDetectStatus === 'loading') {
       $('noAccountTitle').textContent = 'Waiting for X to load…';
       $('noAccountCopy').textContent = 'Your X tab is still loading. Your account will connect automatically in a moment, or tap Check again.';
+    } else if (lastDetectStatus === 'new_layout') {
+      $('noAccountTitle').textContent = "X's new layout isn't fully supported yet";
+      $('noAccountCopy').textContent = NEW_LAYOUT_ACCOUNT_MSG;
     } else if (lastDetectStatus === 'error') {
       $('noAccountTitle').textContent = "Can't read this X tab";
       $('noAccountCopy').textContent = 'Reload the X tab or make sure X Bulk Clean has site access to x.com in Chrome extension settings, then tap Check again.';
@@ -712,6 +739,13 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   if (previous?.interval) clearInterval(previous.interval);
   if (previous?.style) previous.style.remove();
 
+  // X's new (x-web) layout has no data-testid attributes. Only Tweets/Replies can be read from it so far.
+  const isNewXLayout = () => !document.querySelector('[data-testid="primaryColumn"], article[data-testid="tweet"]')
+    && (Array.from(document.scripts).some(s => /\/x-web\/x-web\/entry-client/.test(s.src || '')) || !!document.querySelector('main article'));
+  const newLayoutScannable = type === 'tweets' || type === 'replies';
+  const NEW_LAYOUT_UNSUPPORTED = "X is showing this tab in its new layout. X Bulk Clean can only scan Tweets and Replies there for now.";
+  if (isNewXLayout() && !newLayoutScannable) return { ok: false, error: NEW_LAYOUT_UNSUPPORTED };
+
   const parseCountText = (raw) => {
     const s = (raw || '').trim().replace(/\u00a0/g, ' ');
     if (!s) return 0;
@@ -779,7 +813,8 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     busy: false,
     emptyCycles: 0,
     startedAt: Date.now(),
-    lastAddedAt: Date.now()
+    lastAddedAt: Date.now(),
+    layout: isNewXLayout() ? 'new' : 'classic'
   };
 
   const ownHandle = () => {
@@ -877,6 +912,65 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   };
   const atBottom = () => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 240;
 
+  // --- X new layout (x-web) readers ---
+  // Posts are <article> elements wrapped in div[role=link][data-href="/user/status/ID"].
+  // Quoted posts are nested <article>s and must be skipped. There is no <time>, so the
+  // date is decoded from the Snowflake ID.
+  const nlTopArticles = root => Array.from(root.querySelectorAll('article')).filter(a => !a.parentElement?.closest('article'));
+  const nlStatusPath = article => {
+    const href = article.closest('[data-href*="/status/"]')?.getAttribute('data-href');
+    if (href) return href;
+    // Focused post on a /status/ page has no data-href wrapper.
+    return /^\/[A-Za-z0-9_]{1,15}\/status\/\d+/.test(location.pathname) && !article.closest('li') ? location.pathname : '';
+  };
+  const nlTweetId = article => nlStatusPath(article).match(/\/status\/(\d+)/)?.[1] || null;
+  const nlAuthor = article => {
+    const fromPath = nlStatusPath(article).match(/^\/([A-Za-z0-9_]{1,15})\/status\//)?.[1];
+    if (fromPath) return fromPath.toLowerCase();
+    for (const a of article.querySelectorAll('a[href^="/"]')) {
+      if (a.closest('article') !== article) continue;
+      const t = (a.textContent || '').trim();
+      if (/^@[A-Za-z0-9_]{1,15}$/.test(t)) return t.slice(1).toLowerCase();
+    }
+    return null;
+  };
+  const nlOwn = (article, selector) => Array.from(article.querySelectorAll(selector)).filter(el => el.closest('article') === article);
+  const nlDate = id => {
+    try { return new Date(Number((BigInt(id) >> 22n) + 1288834974657n)).toISOString(); } catch (_) { return ''; }
+  };
+  const nlText = article => nlOwn(article, 'div[dir="auto"][lang]')[0]?.textContent || '';
+  const nlLikeButton = article => nlOwn(article, '[data-engagement-action="like"] button')[0] || null;
+  const nlLikes = article => {
+    const btn = nlLikeButton(article);
+    if (!btn) return 0;
+    const exact = (btn.getAttribute('aria-label') || '').match(/^\s*([\d.,\s]+)/)?.[1]?.replace(/[^\d]/g, '');
+    return exact ? Number(exact) : parseCountText(btn.textContent || '');
+  };
+  const nlIsReply = article => /Replying to\s+@/i.test((article.textContent || '').slice(0, 300));
+  const nlItem = (article, id, author) => {
+    const text = nlText(article);
+    const reply = nlIsReply(article);
+    const avatar = nlOwn(article, '.x-avatar img[src], img[src*="profile_images"]')[0];
+    const rawAvatar = avatar?.getAttribute('src') || '';
+    return {
+      id,
+      type: reply ? 'reply' : type === 'replies' ? 'post' : 'tweet',
+      classification: type === 'replies' ? (reply ? 'definite' : 'standalone') : type,
+      text,
+      date: nlDate(id),
+      author: author || me || '',
+      avatarUrl: rawAvatar && !rawAvatar.includes('default_profile') ? rawAvatar : '',
+      replyingTo: reply ? ((article.textContent || '').slice(0, 300).match(/Replying to\s+(@[A-Za-z0-9_]{1,15})/i)?.[1] || '') : '',
+      url: `/${author || me || ''}/status/${id}`,
+      likes: nlLikes(article),
+      hasMedia: nlOwn(article, 'video, img[src*="pbs.twimg.com/media/"], img[src*="video_thumb"]').length > 0,
+      hasLinks: nlOwn(article, 'a[href^="https://t.co/"]').length > 0 || /https?:\/\/\S+/i.test(text),
+      layout: 'new',
+      selected: false,
+      discoveredAt: Date.now()
+    };
+  };
+
   const detectRateLimit = () => {
     const toast = document.querySelector('[data-testid="toast"]') || document.querySelector('[role="alert"]');
     const text = (toast?.textContent || '').trim();
@@ -920,8 +1014,26 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     P.busy = true;
     try {
       let added = 0;
-      const scopeRoot = document.querySelector('[data-testid="primaryColumn"]') || document;
-      if (type === 'unfollow') {
+      if (P.layout !== 'new' && isNewXLayout()) P.layout = 'new';
+      if (P.layout === 'new' && !newLayoutScannable) {
+        finish(NEW_LAYOUT_UNSUPPORTED, false);
+        return;
+      }
+      const scopeRoot = document.querySelector('[data-testid="primaryColumn"]') || (P.layout === 'new' && document.querySelector('main')) || document;
+      if (P.layout === 'new') {
+        // Reply markers aren't exposed in the new layout yet, so the Replies scan keeps
+        // every own post it sees (classified as reply when detectable, else standalone).
+        for (const article of nlTopArticles(scopeRoot)) {
+          const id = nlTweetId(article);
+          if (!id || P.seen.has(id)) continue;
+          const author = nlAuthor(article);
+          if (me && author !== me) continue;
+          if (type === 'tweets' && nlIsReply(article)) continue;
+          P.seen.add(id);
+          P.items.push(nlItem(article, id, author));
+          added++;
+        }
+      } else if (type === 'unfollow') {
         for (const cell of scopeRoot.querySelectorAll('[data-testid="UserCell"]')) {
           // Only include accounts actually being followed (excludes "Who to follow" suggestions)
           if (!cell.querySelector('button[data-testid$="-unfollow"]')) continue;
@@ -1117,6 +1229,7 @@ function readPreviewState(sinceIndex = 0) {
     tabHidden: document.hidden || document.visibilityState === 'hidden',
     rateLimitSec: P.rateLimitUntil > Date.now() ? Math.ceil((P.rateLimitUntil - Date.now()) / 1000) : 0,
     count: P.items.length,
+    layout: P.layout || 'classic',
     newItems: P.items.slice(sinceIndex)
   };
 }
@@ -1162,7 +1275,8 @@ function readCleanupState() {
     totalTarget: X.totalTarget || 0,
     activeMs,
     historyPersisted: !!X.historyPersisted,
-    historySaveError: X.historySaveError || null
+    historySaveError: X.historySaveError || null,
+    via: X.via || 'dom'
   };
 }
 
@@ -1175,6 +1289,15 @@ function controlCleanupWorker(command) {
 
 function runCleanupWorker(mode, type, selectedItems, account, performanceMode, replyScope = 'fast', speed = 'safe', whitelistArr = []) {
   if (window.__xCleaner?.interval) return { ok: false, error: 'Another cleanup is already running.' };
+  // X's new (x-web) layout: the post menu and confirm dialog differ and aren't mapped yet.
+  // Refuse up front instead of running a job that silently deletes nothing.
+  const newXLayout = !document.querySelector('[data-testid="primaryColumn"], article[data-testid="tweet"]')
+    && (Array.from(document.scripts).some(s => /\/x-web\/x-web\/entry-client/.test(s.src || '')) || !!document.querySelector('main article'));
+  // Selected-item jobs run through X's own web API (layout-independent), so they work there.
+  const API_TYPES = new Set(['tweets', 'replies', 'media', 'likes', 'bookmarks', 'reposts']);
+  if (newXLayout && !(mode === 'selected' && API_TYPES.has(type))) {
+    return { ok: false, error: "X is showing this tab in its new layout. There, scan first and delete the posts you select. Delete all and Following cleanup aren't supported in this layout yet. Nothing was changed." };
+  }
   if (window.__xbcPreview?.interval) clearInterval(window.__xbcPreview.interval);
   window.__xbcPreview?.style?.remove();
 
@@ -1360,6 +1483,174 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       await sleep(100);
     } while (X.interval);
     return false;
+  };
+
+  // === X web API path (layout-independent) ===
+  // X's web app (classic and new x-web) performs these actions with GraphQL mutations
+  // authenticated by the signed-in session cookie + ct0 CSRF token and the public
+  // web-client bearer token shipped in X's own JS bundle. Using them directly means
+  // selected-item jobs don't depend on X's markup. Query IDs are read from X's bundle
+  // at runtime; these are fallbacks captured from the web client (Dec 2026).
+  const API_FALLBACK_QUERY_IDS = {
+    DeleteTweet: 'nxpZCY2K-I6QoFHAHeojFQ',
+    DeleteRetweet: 'ZyZigVsNiFO6v1dEks1eWg',
+    UnfavoriteTweet: 'ZYKSe-w7KEslx3JhSIk5LA',
+    DeleteBookmark: 'Wlmlj2-xzyS1GN3a6cj-mQ'
+  };
+  const API_OPS = {
+    tweets: { op: 'DeleteTweet', vars: id => ({ tweet_id: id, dark_request: false }) },
+    replies: { op: 'DeleteTweet', vars: id => ({ tweet_id: id, dark_request: false }) },
+    media: { op: 'DeleteTweet', vars: id => ({ tweet_id: id, dark_request: false }) },
+    reposts: { op: 'DeleteRetweet', vars: id => ({ source_tweet_id: id, dark_request: false }) },
+    likes: { op: 'UnfavoriteTweet', vars: id => ({ tweet_id: id }) },
+    bookmarks: { op: 'DeleteBookmark', vars: id => ({ tweet_id: id }) }
+  };
+  const xApi = { bearer: null, queryIds: {}, ready: null };
+  const discoverApi = () => {
+    if (xApi.ready) return xApi.ready;
+    xApi.ready = (async () => {
+      const wanted = Object.keys(API_FALLBACK_QUERY_IDS);
+      const queue = Array.from(document.scripts).map(sc => sc.src || '')
+        .filter(src => /^https:\/\/(abs\.twimg\.com|x\.com|twitter\.com)\//.test(src));
+      const seen = new Set();
+      let fetched = 0;
+      while (queue.length && fetched < 60) {
+        if (xApi.bearer && wanted.every(op => xApi.queryIds[op])) break;
+        const url = queue.shift();
+        if (seen.has(url)) continue;
+        seen.add(url);
+        let text = '';
+        try {
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          text = await res.text();
+        } catch (_) { continue; }
+        fetched++;
+        if (!xApi.bearer) {
+          const m = text.match(/AAAAAAAAAAAAAAAAAAAAA[A-Za-z0-9%]{30,}/);
+          if (m) xApi.bearer = decodeURIComponent(m[0]);
+        }
+        for (const op of wanted) {
+          if (xApi.queryIds[op]) continue;
+          const m = text.match(new RegExp(`queryId:"([\\w-]+)",operationName:"${op}"`));
+          if (m) xApi.queryIds[op] = m[1];
+        }
+        // The new x-web app splits its code into lazily imported chunks.
+        if (/\/x-web\//.test(url)) {
+          const dir = url.slice(0, url.lastIndexOf('/') + 1);
+          for (const c of text.match(/(?:\.\/|assets\/)[\w-]+\.js/g) || []) {
+            try { queue.push(new URL(c, dir).href); } catch (_) {}
+          }
+        }
+      }
+      for (const op of wanted) if (!xApi.queryIds[op]) xApi.queryIds[op] = API_FALLBACK_QUERY_IDS[op];
+      return !!xApi.bearer;
+    })();
+    return xApi.ready;
+  };
+  const csrfToken = () => document.cookie.match(/(?:^|;\s*)ct0=([^;]+)/)?.[1] || '';
+  // Returns { ok } | { ok, gone } | { rateLimited, resetAt } | { systemic, error } | { error }
+  const apiAction = async id => {
+    const spec = API_OPS[type];
+    const queryId = xApi.queryIds[spec.op];
+    let res;
+    try {
+      res = await fetch(`/i/api/graphql/${queryId}/${spec.op}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          authorization: `Bearer ${xApi.bearer}`,
+          'content-type': 'application/json',
+          'x-csrf-token': csrfToken(),
+          'x-twitter-auth-type': 'OAuth2Session',
+          'x-twitter-active-user': 'yes',
+          'x-twitter-client-language': document.documentElement.lang || 'en'
+        },
+        body: JSON.stringify({ variables: spec.vars(id), queryId })
+      });
+    } catch (err) {
+      return { error: err?.message || 'Network error' };
+    }
+    let json = null;
+    try { json = await res.json(); } catch (_) {}
+    const errors = Array.isArray(json?.errors) ? json.errors : [];
+    const codes = errors.map(e => e?.code);
+    if (res.status === 429 || codes.includes(88)) {
+      const reset = Number(res.headers.get('x-rate-limit-reset')) * 1000;
+      return { rateLimited: true, resetAt: reset > Date.now() ? reset : Date.now() + 15 * 60 * 1000 };
+    }
+    if (res.ok && !errors.length) return { ok: true };
+    // 144 / 34: the post no longer exists, which is the outcome the user asked for.
+    if (codes.includes(144) || codes.includes(34)) return { ok: true, gone: true };
+    const message = errors[0]?.message || `HTTP ${res.status}`;
+    // Auth/CSRF failures or an unknown query ID affect every item, not just this one.
+    if ([401, 403, 404].includes(res.status) || codes.includes(32) || codes.includes(353) || /query|validation/i.test(message)) {
+      return { systemic: true, error: message };
+    }
+    return { error: message };
+  };
+  const recordSuccess = (id, snap) => {
+    const actionAt = new Date().toISOString();
+    const base = {
+      id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || me || '',
+      url: snap?.url || `/${me || ''}/status/${id}`
+    };
+    if (type === 'likes') X.backup.unliked.push({ ...base, action: 'unliked', actionAt });
+    else if (type === 'bookmarks') X.backup.unbookmarked.push({ ...base, action: 'unbookmarked', actionAt });
+    else if (type === 'reposts') X.backup.unreposted.push({ ...base, action: 'unreposted', actionAt });
+    else if (type === 'media') {
+      const mediaKind = snap?.mediaKind || (replyScope === 'photo' ? 'photo' : 'video');
+      X.backup.media.push({ ...base, mediaKind, action: mediaKind === 'photo' ? 'deleted_photo' : 'deleted_video', actionAt });
+    } else {
+      const standalone = type === 'replies' && snap?.classification === 'standalone';
+      const row = { ...base, classification: snap?.classification || '', action: type === 'replies' && !standalone ? 'deleted_reply' : 'deleted', actionAt };
+      if (type === 'replies' && !standalone) X.backup.replies.push(row);
+      else X.backup.tweets.push(row);
+    }
+    X.succeededIds.add(id);
+    X.successCount++;
+    updateOverlay();
+  };
+  // Selected jobs work straight from the list of IDs: no scrolling or clicking needed.
+  let apiQueueActive = isSelected && API_TYPES.has(type);
+  X.via = apiQueueActive ? 'api' : 'dom';
+  const fallBackToDom = async reason => {
+    if (newXLayout) {
+      await stop(`X's web API is unavailable (${reason}). Nothing more was changed.`);
+      return;
+    }
+    apiQueueActive = false;
+    X.via = 'dom';
+    X.apiFallbackReason = reason;
+  };
+  const apiTick = async () => {
+    if (!(await discoverApi())) { await fallBackToDom('could not read X session settings'); return; }
+    const pending = Array.from(selected.values()).filter(item => !X.processed.has(item.id));
+    let handled = 0;
+    const perCycle = fast ? 4 : 2;
+    for (const item of pending) {
+      if (!X.interval || X.paused || !apiQueueActive) break;
+      X.processed.add(item.id);
+      const result = await apiAction(item.id);
+      if (result.rateLimited) {
+        X.processed.delete(item.id);
+        X.rateLimitUntil = result.resetAt;
+        await stop('Rate limited by X — wait a few moments before starting another job');
+        return;
+      }
+      if (result.systemic) {
+        X.processed.delete(item.id);
+        await fallBackToDom(result.error);
+        return;
+      }
+      if (result.ok) recordSuccess(item.id, item);
+      else X.lastApiError = result.error;
+      if (++handled >= perCycle) break;
+      await sleep(stepDelay(900));
+    }
+    if (X.interval && Array.from(selected.keys()).every(id => X.processed.has(id))) {
+      await stop(`Finished — ${X.successCount} ${progressVerb}`);
+    }
   };
 
   const progressVerb = type === 'unfollow' ? 'unfollowed' : type === 'likes' ? 'unliked' : (type === 'reposts' || type === 'bookmarks') ? 'removed' : 'deleted';
@@ -1595,6 +1886,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     try {
       const issue = detectIssue();
       if (issue) { await stop(issue); return; }
+      if (apiQueueActive) { await apiTick(); return; }
       const candidates = [];
       const scopeRoot = document.querySelector('[data-testid="primaryColumn"]') || document;
 
@@ -2009,7 +2301,7 @@ function openSettings(scrollToId = null) {
   settingsOpen = true;
   $('openSettingsBtn').classList.add('active');
   $('settingsNewDot').hidden = true;
-  const ver = chrome.runtime.getManifest?.().version || '1.7.0';
+  const ver = chrome.runtime.getManifest?.().version || '1.7.1';
   chrome.storage.local.set({ lastSeenSettingsVersion: ver }).catch(() => {});
   $('headerBrand').hidden = true;
   $('settingsBackBtn').hidden = false;
@@ -2999,6 +3291,7 @@ async function pollLoop() {
     clearInterval(pollTimer);
     pollTimer = null;
     setAccountIssue('');
+    if (state.layout === 'new' && state.issue) showError(state.issue);
     if (state.type === currentType) {
       renderCachedStatusBar(cache);
       setView('stopped');
@@ -3013,6 +3306,7 @@ async function pollLoop() {
     pollTimer = null;
     setAccountIssue('');
     await chrome.storage.local.remove(['activePreviewSession']);
+    if (state.layout === 'new' && finishedType === 'replies') showError(NEW_LAYOUT_REPLIES_NOTE);
     if (finishedType === currentType) {
       showDoneBanner(finishedType, cache, true);
       setView('review');
@@ -3369,7 +3663,7 @@ async function initialize() {
   const defSpeedRadio = document.querySelector(`input[name="defaultSpeed"][value="${defaultCleanupSpeed}"]`);
   if (defSpeedRadio) defSpeedRadio.checked = true;
 
-  const currentVer = chrome.runtime.getManifest?.().version || '1.7.0';
+  const currentVer = chrome.runtime.getManifest?.().version || '1.7.1';
   const hasNewSettings = settings.lastSeenSettingsVersion !== currentVer;
   const hasNewChangelog = settings.lastSeenChangelogVersion !== currentVer;
   $('settingsNewDot').hidden = !hasNewSettings;
@@ -3455,7 +3749,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('reviewBanner').hidden = true;
   });
   $('settingsChangelogLink').addEventListener('click', () => {
-    const ver = chrome.runtime.getManifest?.().version || '1.7.0';
+    const ver = chrome.runtime.getManifest?.().version || '1.7.1';
     chrome.storage.local.set({ lastSeenChangelogVersion: ver, lastSeenSettingsVersion: ver });
     $('changelogNewPill').hidden = true;
     $('settingsNewDot').hidden = true;

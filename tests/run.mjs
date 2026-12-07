@@ -14,14 +14,20 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 let passed = 0;
 let failed = 0;
 
+const tests = [];
 function test(name, fn) {
-  try {
-    fn();
-    console.log(`  ✓ ${name}`);
-    passed++;
-  } catch (err) {
-    console.error(`  ✗ ${name}\n    ${err.message}`);
-    failed++;
+  tests.push([name, fn]);
+}
+async function runTests() {
+  for (const [name, fn] of tests) {
+    try {
+      await fn();
+      console.log(`  ✓ ${name}`);
+      passed++;
+    } catch (err) {
+      console.error(`  ✗ ${name}\n    ${err.message}`);
+      failed++;
+    }
   }
 }
 
@@ -193,5 +199,95 @@ test('Critical Issue #2 & v1.6.x guards are present in sidepanel.js', () => {
   assert.ok(!/setOptions\s*\(\s*\{[^}]*\btabId\b/.test(backgroundJs), 'background.js should keep Side Panel window-scoped (no tabId in setOptions)');
 });
 
+// 5. X new layout (x-web) support
+test('nlDate decodes tweet Snowflake IDs to the same timestamp X shows in <time>', () => {
+  const m = sidepanelJs.match(/const nlDate = id => \{[\s\S]*?\n  \};/);
+  assert.ok(m, 'nlDate not found');
+  const nlDate = new Function(`${m[0]}; return nlDate;`)();
+  // Ground truth captured from X's classic <time datetime> on the same posts.
+  assert.equal(nlDate('2129955948668055739').slice(0, 19), '2026-12-07T15:07:25');
+  assert.equal(nlDate('1865863041285251338').slice(0, 19), '2024-12-08T20:56:29');
+  assert.equal(nlDate('not-an-id'), '');
+});
+
+test('New X layout is detected in account check, scanner, and cleanup worker', () => {
+  const detector = /\\\/x-web\\\/x-web\\\/entry-client/;
+  assert.ok((sidepanelJs.match(new RegExp(detector.source, 'g')) || []).length >= 3, 'x-web entry-client detector should appear in detectAccount, scanner, and worker');
+  assert.ok(sidepanelJs.includes("return { _status: 'new_layout' }"), 'detectAccount must report new_layout instead of logged_out');
+  assert.ok(sidepanelJs.includes("lastDetectStatus === 'new_layout'"), 'Panel must render a new_layout account state');
+  assert.ok(sidepanelJs.includes("if (newXLayout && !(mode === 'selected' && API_TYPES.has(type)))"), 'Cleanup worker must refuse non-API jobs in the new layout');
+  assert.ok(sidepanelJs.includes("if (P.layout === 'new' && !newLayoutScannable)"), 'Scanner must stop unsupported types in the new layout');
+  assert.ok(sidepanelJs.includes("!a.parentElement?.closest('article')"), 'New-layout scan must skip nested quoted-post articles');
+  assert.ok(sidepanelJs.includes("'[data-testid=\"primaryColumn\"], main article'"), 'waitForPrimaryColumn must also accept the new layout');
+});
+
+// 6. X web API cleanup path
+const loadApiAction = (type, responder) => {
+  const start = sidepanelJs.indexOf('  const API_FALLBACK_QUERY_IDS = {');
+  const endMarker = "    return { error: message };\n  };";
+  const end = sidepanelJs.indexOf(endMarker, start);
+  assert.ok(start > 0 && end > start, 'API block not found');
+  const block = sidepanelJs.slice(start, end + endMarker.length);
+  const calls = [];
+  const fetch = async (url, init) => { calls.push({ url, init }); return responder(url, init); };
+  const document = { cookie: 'a=1; ct0=csrf123; b=2', documentElement: { lang: 'en' }, scripts: [] };
+  const fn = new Function('type', 'fetch', 'document', `${block}; xApi.bearer = 'TEST'; xApi.queryIds = { ...API_FALLBACK_QUERY_IDS }; return apiAction;`);
+  return { apiAction: fn(type, fetch, document), calls };
+};
+const jsonResponse = (status, body, headers = {}) => ({
+  status, ok: status >= 200 && status < 300,
+  headers: { get: k => headers[k.toLowerCase()] ?? null },
+  json: async () => body
+});
+
+test('API action sends the right GraphQL mutation for each cleanup type', async () => {
+  const expect = {
+    tweets: ['DeleteTweet', { tweet_id: '42', dark_request: false }],
+    replies: ['DeleteTweet', { tweet_id: '42', dark_request: false }],
+    media: ['DeleteTweet', { tweet_id: '42', dark_request: false }],
+    reposts: ['DeleteRetweet', { source_tweet_id: '42', dark_request: false }],
+    likes: ['UnfavoriteTweet', { tweet_id: '42' }],
+    bookmarks: ['DeleteBookmark', { tweet_id: '42' }]
+  };
+  for (const [type, [op, vars]] of Object.entries(expect)) {
+    const { apiAction, calls } = loadApiAction(type, () => jsonResponse(200, { data: {} }));
+    assert.deepEqual(await apiAction('42'), { ok: true });
+    const { url, init } = calls[0];
+    assert.match(url, new RegExp(`^/i/api/graphql/[\\w-]+/${op}$`));
+    assert.deepEqual(JSON.parse(init.body).variables, vars);
+    assert.equal(init.headers['x-csrf-token'], 'csrf123');
+    assert.equal(init.headers.authorization, 'Bearer TEST');
+    assert.equal(init.credentials, 'include');
+  }
+});
+
+test('API action classifies rate limits, gone posts, systemic and item errors', async () => {
+  const run = async res => (await loadApiAction('tweets', () => res).apiAction('1'));
+  const reset = Math.floor(Date.now() / 1000) + 600;
+  const rl = await run(jsonResponse(429, null, { 'x-rate-limit-reset': String(reset) }));
+  assert.equal(rl.rateLimited, true);
+  assert.equal(rl.resetAt, reset * 1000);
+  assert.equal((await run(jsonResponse(200, { errors: [{ code: 88, message: 'Rate limit exceeded' }] }))).rateLimited, true);
+  assert.deepEqual(await run(jsonResponse(200, { errors: [{ code: 144, message: 'No status found' }] })), { ok: true, gone: true });
+  assert.equal((await run(jsonResponse(403, { errors: [{ code: 353, message: 'CSRF' }] }))).systemic, true);
+  assert.equal((await run(jsonResponse(404, null))).systemic, true);
+  assert.equal((await run(jsonResponse(400, { errors: [{ message: 'Query: Unspecified' }] }))).systemic, true);
+  const item = await run(jsonResponse(200, { errors: [{ code: 139, message: 'Some item error' }] }));
+  assert.equal(item.systemic, undefined);
+  assert.equal(item.error, 'Some item error');
+  const net = await loadApiAction('tweets', () => { throw new Error('offline'); }).apiAction('1');
+  assert.equal(net.error, 'offline');
+});
+
+test('Selected cleanup jobs route through the API path with DOM fallback', () => {
+  assert.ok(sidepanelJs.includes('if (apiQueueActive) { await apiTick(); return; }'), 'Worker interval must use the API queue first');
+  assert.ok(sidepanelJs.includes('let apiQueueActive = isSelected && API_TYPES.has(type);'), 'API path must be limited to selected jobs of supported types');
+  assert.ok(/fallBackToDom = async reason => \{\s*if \(newXLayout\)/.test(sidepanelJs), 'Fallback must stop (not click) in the new layout');
+  for (const op of ['DeleteTweet', 'DeleteRetweet', 'UnfavoriteTweet', 'DeleteBookmark']) {
+    assert.match(sidepanelJs, new RegExp(`${op}: '[\\w-]{20,24}'`), `Missing fallback query ID for ${op}`);
+  }
+});
+
+await runTests();
 console.log(`\nResult: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);
