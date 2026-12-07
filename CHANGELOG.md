@@ -1,5 +1,11 @@
 # Changelog 📋
 
+## [1.7.2] - 2026-12-08 ✨
+
+### Fixed 🐛
+
+- 🔧 Fixed "X's web API is unavailable" when deleting selected items in X's new layout ([#3](https://github.com/agmmnn/x-bulk-clean/issues/3)).
+
 ## [1.7.1] - 2026-12-07 ✨
 
 ### Added 🚀

@@ -288,6 +288,48 @@ test('Selected cleanup jobs route through the API path with DOM fallback', () =>
   }
 });
 
+test('Token discovery searches loaded JS files and falls back to the built-in web token', async () => {
+  const start = sidepanelJs.indexOf('  const API_FALLBACK_QUERY_IDS = {');
+  const endMarker = '    return xApi.ready;\n  };';
+  const end = sidepanelJs.indexOf(endMarker, start);
+  assert.ok(start > 0 && end > start, 'discoverApi block not found');
+  const block = sidepanelJs.slice(start, end + endMarker.length);
+  const bearer = block.match(/const API_FALLBACK_BEARER = '([^']+)'/)?.[1];
+  assert.ok(bearer, 'Missing API_FALLBACK_BEARER');
+  const crypto = await import('node:crypto');
+  assert.equal(crypto.createHash('sha256').update(bearer).digest('hex').slice(0, 12), 'a3e5e2d0b256', 'Fallback token must match the token both X web apps ship');
+
+  const run = async ({ scripts = [], resources = [], files = {} }) => {
+    const fetched = [];
+    const fetch = async url => { fetched.push(url); return { ok: url in files, text: async () => files[url] || '' }; };
+    const document = { scripts: scripts.map(src => ({ src })), querySelectorAll: () => [] };
+    const performance = { getEntriesByType: () => resources.map(name => ({ name })) };
+    const X = {};
+    const newXLayout = false;
+    const discover = new Function('fetch', 'document', 'performance', 'X', 'newXLayout', `${block}; return async () => ({ ok: await discoverApi(), xApi });`)(fetch, document, performance, X, newXLayout);
+    return { ...(await discover()), fetched, source: X.apiBearerSource };
+  };
+
+  // Nothing readable on the page: still ready, using the built-in token and query IDs.
+  const none = await run({});
+  assert.equal(none.ok, true);
+  assert.equal(none.source, 'fallback');
+  assert.equal(none.xApi.bearer, bearer);
+  assert.equal(none.xApi.queryIds.DeleteTweet, 'nxpZCY2K-I6QoFHAHeojFQ');
+
+  // Token only in a lazily loaded chunk that no <script> tag links to (signed-in x-web case).
+  const chunk = 'https://abs.twimg.com/x-web/x-web/assets/Lazy-abc.js';
+  const fromLoaded = await run({
+    scripts: ['https://abs.twimg.com/x-web/x-web/entry-client-xyz.js'],
+    resources: ['https://pbs.twimg.com/media/a.jpg', chunk],
+    files: { [chunk]: 'h.set(`Authorization`,`Bearer AAAAAAAAAAAAAAAAAAAAAPAGEPAGEPAGEPAGEPAGEPAGEPAGEPAGE%3D1234`)' }
+  });
+  assert.equal(fromLoaded.source, 'page');
+  assert.equal(fromLoaded.xApi.bearer, 'AAAAAAAAAAAAAAAAAAAAAPAGEPAGEPAGEPAGEPAGEPAGEPAGEPAGE=1234');
+  assert.ok(fromLoaded.fetched.includes(chunk), 'Must fetch JS files the page loaded');
+  assert.ok(!fromLoaded.fetched.some(u => u.includes('pbs.twimg.com')), 'Must only fetch X script files');
+});
+
 await runTests();
 console.log(`\nResult: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

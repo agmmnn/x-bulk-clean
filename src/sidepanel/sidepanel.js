@@ -1497,6 +1497,10 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     UnfavoriteTweet: 'ZYKSe-w7KEslx3JhSIk5LA',
     DeleteBookmark: 'Wlmlj2-xzyS1GN3a6cj-mQ'
   };
+  // X's public web-client bearer token: the same constant ships in every visitor's copy of
+  // both the classic and new x-web bundles (it identifies the web app, not the user). Used
+  // only if it can't be read from the page's own scripts.
+  const API_FALLBACK_BEARER = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs=1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const API_OPS = {
     tweets: { op: 'DeleteTweet', vars: id => ({ tweet_id: id, dark_request: false }) },
     replies: { op: 'DeleteTweet', vars: id => ({ tweet_id: id, dark_request: false }) },
@@ -1510,12 +1514,22 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     if (xApi.ready) return xApi.ready;
     xApi.ready = (async () => {
       const wanted = Object.keys(API_FALLBACK_QUERY_IDS);
-      const queue = Array.from(document.scripts).map(sc => sc.src || '')
-        .filter(src => /^https:\/\/(abs\.twimg\.com|x\.com|twitter\.com)\//.test(src));
+      // Start with <script> tags (classic main.js holds everything), then every JS file the
+      // page actually loaded. The new x-web app lazy-loads chunks whose import chain differs
+      // between the logged-out and signed-in builds, so following imports alone can miss them.
+      const isXScript = src => /^https:\/\/(abs\.twimg\.com|x\.com|twitter\.com)\/[^?#]+\.js(?:[?#]|$)/.test(src || '');
+      const loaded = [
+        ...Array.from(document.querySelectorAll('link[rel="modulepreload"], link[rel="preload"][as="script"]')).map(l => l.href),
+        ...(performance.getEntriesByType?.('resource') || []).map(e => e.name)
+      ];
+      const queue = [...Array.from(document.scripts).map(sc => sc.src || ''), ...loaded].filter(isXScript);
       const seen = new Set();
       let fetched = 0;
-      while (queue.length && fetched < 60) {
-        if (xApi.bearer && wanted.every(op => xApi.queryIds[op])) break;
+      const deadline = Date.now() + 8000;
+      while (queue.length && fetched < 150 && Date.now() < deadline) {
+        // The new x-web bundle doesn't embed query IDs in this form, so there the built-in
+        // IDs are used and the search can stop as soon as the token is found.
+        if (xApi.bearer && (newXLayout || wanted.every(op => xApi.queryIds[op]))) break;
         const url = queue.shift();
         if (seen.has(url)) continue;
         seen.add(url);
@@ -1544,6 +1558,8 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         }
       }
       for (const op of wanted) if (!xApi.queryIds[op]) xApi.queryIds[op] = API_FALLBACK_QUERY_IDS[op];
+      X.apiBearerSource = xApi.bearer ? 'page' : 'fallback';
+      if (!xApi.bearer) xApi.bearer = API_FALLBACK_BEARER;
       return !!xApi.bearer;
     })();
     return xApi.ready;
@@ -2301,7 +2317,7 @@ function openSettings(scrollToId = null) {
   settingsOpen = true;
   $('openSettingsBtn').classList.add('active');
   $('settingsNewDot').hidden = true;
-  const ver = chrome.runtime.getManifest?.().version || '1.7.1';
+  const ver = chrome.runtime.getManifest?.().version || '1.7.2';
   chrome.storage.local.set({ lastSeenSettingsVersion: ver }).catch(() => {});
   $('headerBrand').hidden = true;
   $('settingsBackBtn').hidden = false;
@@ -3663,7 +3679,7 @@ async function initialize() {
   const defSpeedRadio = document.querySelector(`input[name="defaultSpeed"][value="${defaultCleanupSpeed}"]`);
   if (defSpeedRadio) defSpeedRadio.checked = true;
 
-  const currentVer = chrome.runtime.getManifest?.().version || '1.7.1';
+  const currentVer = chrome.runtime.getManifest?.().version || '1.7.2';
   const hasNewSettings = settings.lastSeenSettingsVersion !== currentVer;
   const hasNewChangelog = settings.lastSeenChangelogVersion !== currentVer;
   $('settingsNewDot').hidden = !hasNewSettings;
@@ -3749,7 +3765,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('reviewBanner').hidden = true;
   });
   $('settingsChangelogLink').addEventListener('click', () => {
-    const ver = chrome.runtime.getManifest?.().version || '1.7.1';
+    const ver = chrome.runtime.getManifest?.().version || '1.7.2';
     chrome.storage.local.set({ lastSeenChangelogVersion: ver, lastSeenSettingsVersion: ver });
     $('changelogNewPill').hidden = true;
     $('settingsNewDot').hidden = true;
