@@ -363,7 +363,7 @@ test('New-layout post tagger classifies posts, replies, and reposts from X\'s ow
   assert.equal(unreadable.dataset.xbcUserHandle, undefined, 'Cells without readable data stay untagged');
 
   // Scanner rules that depend on the tags.
-  assert.ok(sidepanelJs.includes("if (type === 'tweets' && (kind === 'reply' || nlIsReply(article))) continue;"), 'Tweets scan must skip replies');
+  assert.ok(sidepanelJs.includes("if (type === 'tweets' && (kind ? kind === 'reply' : nlIsReply(article))) continue;"), 'Tweets scan must skip replies');
   assert.ok(sidepanelJs.includes("if (type === 'replies' && replyScope === 'fast' && kind && kind !== 'reply') continue;"), 'Replies scan must skip the posts being replied to');
   assert.ok(sidepanelJs.includes("if (kind !== 'repost') continue;"), 'Reposts scan must keep only reposts');
   assert.ok(sidepanelJs.includes("if (needsKind && !kind && !P.nlTagsMissing) continue;"), 'Untagged posts wait for the next tick instead of being guessed');
@@ -492,6 +492,153 @@ test('Token discovery searches loaded JS files and falls back to the built-in we
   assert.equal(fromLoaded.xApi.bearer, 'AAAAAAAAAAAAAAAAAAAAAPAGEPAGEPAGEPAGEPAGEPAGEPAGEPAGE=1234');
   assert.ok(fromLoaded.fetched.includes(chunk), 'Must fetch JS files the page loaded');
   assert.ok(!fromLoaded.fetched.some(u => u.includes('pbs.twimg.com')), 'Must only fetch X script files');
+});
+
+// ── New-layout fixtures ─────────────────────────────────────────────────────
+// Sanitized copies of real x-web pages (tests/fixtures/new-layout). Each one is served at its
+// original X path and the real tagger + scanner run on it in headless Chrome, with X's React
+// post/user data attached the way X attaches it. Skipped when no Chrome is installed.
+const findChrome = () => [
+  process.env.CHROME_PATH,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser'
+].find(p => p && fs.existsSync(p));
+
+const topLevelFunction = name => {
+  const start = sidepanelJs.indexOf(`\nfunction ${name}(`);
+  assert.ok(start >= 0, `Missing function ${name}`);
+  const next = sidepanelJs.slice(start + 1).search(/\n(async )?function |\nconst |\nlet /);
+  return sidepanelJs.slice(start + 1, next < 0 ? undefined : start + 1 + next);
+};
+
+async function scanFixture(chrome, port, name, type, scope = 'fast') {
+  const { execFile } = await import('node:child_process');
+  const os = await import('node:os');
+  const html = read(`tests/fixtures/new-layout/${name}.html`);
+  const meta = JSON.parse(html.match(/<script type="application\/json" id="fixture">([\s\S]*?)<\/script>/)[1]);
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'xbc-fixture-'));
+  const url = `http://127.0.0.1:${port}${meta.path}?fixture=${name}&type=${type}&scope=${scope}`;
+  try {
+    const dom = await new Promise((resolve, reject) => execFile(chrome, [
+      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+      `--user-data-dir=${profile}`, '--virtual-time-budget=6000', '--dump-dom', url
+    ], { timeout: 60000, maxBuffer: 16 * 1024 * 1024 }, (err, out) => (err ? reject(err) : resolve(out))));
+    const raw = dom.match(/<pre id="xbc-out">([\s\S]*?)<\/pre>/)?.[1];
+    assert.ok(raw, `${name}: the harness produced no result`);
+    return JSON.parse(raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+  } finally {
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+test('New-layout fixtures: every tab scans the right items from real X markup (headless Chrome)', async () => {
+  const chrome = findChrome();
+  if (!chrome) {
+    console.log('    (skipped: no Chrome found; set CHROME_PATH to run it)');
+    return;
+  }
+  const http = await import('node:http');
+  const harness = `${topLevelFunction('installPostTagger')}
+${topLevelFunction('startPreviewScanner')}
+${topLevelFunction('readPreviewState')}
+(() => {
+  const params = new URLSearchParams(location.search);
+  const meta = JSON.parse(document.getElementById('fixture').textContent);
+  // Attach X's React data the way x-web does: a fiber expando on the element.
+  for (const el of document.querySelectorAll('[data-fixture-key]')) {
+    const key = el.getAttribute('data-fixture-key');
+    const post = meta.data.posts[key];
+    const person = meta.data.people[key];
+    if (post) el.__reactFiber$fixture = { memoizedProps: {}, return: { memoizedProps: { tweetResults: post }, return: null } };
+    if (person) el.__reactFiber$fixture = { memoizedProps: {}, return: { memoizedProps: { fields: person }, return: null } };
+  }
+  installPostTagger();
+  const start = startPreviewScanner(params.get('type'), null, false, params.get('scope'));
+  setTimeout(() => {
+    const out = document.createElement('pre');
+    out.id = 'xbc-out';
+    out.textContent = JSON.stringify({ start, state: readPreviewState(0) });
+    document.body.appendChild(out);
+  }, 4500);
+})();`;
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname.startsWith('/x-web/x-web/entry-client')) { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(''); return; }
+    if (url.pathname === '/__harness.js') { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(harness); return; }
+    const name = url.searchParams.get('fixture');
+    if (!name || !/^[a-z-]+$/.test(name)) { res.writeHead(404); res.end(); return; }
+    const body = read(`tests/fixtures/new-layout/${name}.html`);
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html lang="en"><head><script src="/x-web/x-web/entry-client-fixture.js"></script></head><body>${body}<script src="/__harness.js"></script></body></html>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const cases = {
+      posts: ['posts', 'tweets'],
+      reposts: ['reposts', 'reposts'],
+      media: ['media', 'media', 'photo'],
+      likes: ['likes', 'likes'],
+      bookmarks: ['bookmarks', 'bookmarks'],
+      following: ['following', 'unfollow'],
+      statusTweets: ['status-replies', 'tweets'],
+      statusReplies: ['status-replies', 'replies'],
+      repliesEmpty: ['replies-empty', 'replies']
+    };
+    const results = Object.fromEntries(await Promise.all(Object.entries(cases).map(async ([key, args]) => [key, await scanFixture(chrome, port, ...args)])));
+    for (const [key, r] of Object.entries(results)) {
+      assert.deepEqual(r.start, { ok: true }, `${key}: scanner refused to start`);
+      assert.equal(r.state.layout, 'new', `${key}: must be detected as the new layout`);
+    }
+    const ids = key => results[key].state.newItems.map(i => i.id);
+    const only = key => results[key].state.newItems;
+
+    // Posts: own posts with text, no replies.
+    assert.deepEqual(ids('posts'), ['1865863041285251338', '1865567158173868176', '1865531346921148610']);
+    assert.ok(only('posts').every(i => i.type === 'tweet' && i.text.startsWith('Sample text') && i.author === 'me_test'));
+
+    // Reposts: the shown post's ID (what undoing needs), text and avatar from the inner post.
+    assert.deepEqual(ids('reposts'), ['2133453966558322854', '2133951793193419064']);
+    for (const item of only('reposts')) {
+      assert.equal(item.type, 'repost');
+      assert.match(item.text, /^Sample text/, 'Repost text must come from the inner post');
+      assert.ok(item.avatarUrl.includes('profile_images'), 'Repost avatar must come from the inner post');
+      assert.ok(item.hasMedia);
+    }
+
+    // Media: grid tiles; the video tile on the Photos grid is labeled as a video; empty cells skipped.
+    assert.deepEqual(only('media').map(i => [i.id, i.mediaKind]), [
+      ['2130822681620893944', 'photo'], ['2130773889240440918', 'photo'], ['2130424188087533570', 'video'], ['2123850915061104735', 'photo']
+    ]);
+    assert.ok(only('media').every(i => i.thumbUrl && i.date.startsWith('20')));
+
+    // Likes / Bookmarks: the pressed button decides, whoever wrote the post.
+    assert.deepEqual(only('likes').map(i => [i.id, i.type]), [['2033901350652940300', 'like']]);
+    assert.deepEqual(only('bookmarks').map(i => [i.id, i.type]), [['2033901350652940300', 'bookmark']]);
+
+    // Following: everyone followed, with user ID for the unfollow request, bio and avatar.
+    assert.deepEqual(only('following').map(i => [i.username, i.userId, i.followsYou]), [['user_1', '9001', false], ['user_2', '9002', false], ['user_4', '9003', false]]);
+    const withBio = only('following').find(i => i.username === 'user_2');
+    assert.equal(withBio.displayName, 'Display user_2');
+    assert.equal(withBio.bio, 'Sample text 1');
+    assert.ok(!withBio.noAvatar);
+
+    // A post page: Tweets never lists the reply or someone else's (promoted) post;
+    // Replies lists only your reply.
+    assert.deepEqual(ids('statusTweets'), ['2133923505636847695'], 'The open post itself is listed under Tweets');
+    assert.ok(!ids('statusTweets').includes('2134007272309223773'), 'A reply must not be listed under Tweets');
+    assert.ok(!ids('statusTweets').includes('2128553913356083263'), "Someone else's post must not be listed");
+    assert.deepEqual(only('statusReplies').map(i => [i.id, i.type]), [['2134007272309223773', 'reply']]);
+
+    assert.equal(results.repliesEmpty.state.count, 0);
+  } finally {
+    server.close();
+  }
 });
 
 await runTests();

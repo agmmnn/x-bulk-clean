@@ -1145,8 +1145,12 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   const nlStatusPath = article => {
     const href = article.closest('[data-href*="/status/"]')?.getAttribute('data-href');
     if (href) return href;
-    // Focused post on a /status/ page has no data-href wrapper.
-    return /^\/[A-Za-z0-9_]{1,15}\/status\/\d+/.test(location.pathname) && !article.closest('li') ? location.pathname : '';
+    // The open post on a /status/ page is the only post without a data-href wrapper
+    // (it still sits in a list item, like the replies under it).
+    const statusPath = location.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/\d+/)?.[0];
+    if (!statusPath) return '';
+    const unwrapped = nlTopArticles(document.querySelector('main') || document).filter(a => !a.closest('[data-href*="/status/"]'));
+    return unwrapped[0] === article ? statusPath : '';
   };
   const nlTweetId = article => nlStatusPath(article).match(/\/status\/(\d+)/)?.[1] || null;
   const nlAuthor = article => {
@@ -1188,7 +1192,9 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   };
   const nlItem = (article, id, author, kind = null) => {
     const text = nlText(article);
-    const reply = kind === 'reply' || nlIsReply(article);
+    // X's own data decides; the "Replying to" text is only a fallback (the reply box under an
+    // open post says "Replying to" too).
+    const reply = kind ? kind === 'reply' : nlIsReply(article);
     const avatar = nlOwn(article, '.x-avatar img[src], img[src*="profile_images"]')[0];
     const rawAvatar = avatar?.getAttribute('src') || '';
     return {
@@ -1305,10 +1311,12 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
           added++;
         }
       } else if (P.layout === 'new' && type === 'media') {
-        // The Media tab is a grid of tiles (<a href="/user/status/ID/photo/1"><img>). The page is
-        // already filtered to photos or videos (?filter=), so the tile kind follows the scope.
-        // Timeline-style posts with media are read too, in case X renders them that way.
-        const mediaKind = replyScope === 'video' ? 'video' : 'photo';
+        // The Media tab is a grid of tiles (<a href="/user/status/ID/photo/1"><img>, or /video/1
+        // with a video thumbnail). The Photos grid can include videos, so each tile's kind is read
+        // from the tile itself. Timeline-style posts with media are read too, in case X renders them.
+        const scopeKind = replyScope === 'video' ? 'video' : 'photo';
+        const kindOf = (href, img, video) => (video || /\/video\/\d/.test(href) || /video_thumb/.test(img?.getAttribute('src') || '') ? 'video'
+          : /\/photo\/\d/.test(href) || /pbs\.twimg\.com\/media\//.test(img?.getAttribute('src') || '') ? 'photo' : scopeKind);
         const tiles = new Map();
         for (const a of scopeRoot.querySelectorAll('a[href*="/status/"]')) {
           if (a.closest('article')) continue;
@@ -1316,7 +1324,7 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
           const img = a.querySelector('img[src]');
           const video = a.querySelector('video');
           if (!m || (!img && !video)) continue;
-          if (!tiles.has(m[2])) tiles.set(m[2], { author: m[1].toLowerCase(), img, video, text: (img?.getAttribute('alt') || '').trim() });
+          if (!tiles.has(m[2])) tiles.set(m[2], { author: m[1].toLowerCase(), img, video, kind: kindOf(a.getAttribute('href') || '', img, video), text: (img?.getAttribute('alt') || '').trim() });
         }
         for (const article of nlTopArticles(scopeRoot)) {
           const id = nlTweetId(article);
@@ -1324,7 +1332,7 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
           const video = nlOwn(article, 'video')[0];
           const img = nlOwn(article, 'img[src*="pbs.twimg.com/media/"], img[src*="video_thumb"]')[0];
           if (!video && !img) continue;
-          tiles.set(id, { author: nlAuthor(article), img, video, text: nlText(article) });
+          tiles.set(id, { author: nlAuthor(article), img, video, kind: kindOf('', img, video), text: nlText(article) });
         }
         for (const [id, tile] of tiles) {
           if (P.seen.has(id)) continue;
@@ -1334,9 +1342,9 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
           P.seen.add(id);
           P.items.push({
             id,
-            type: mediaKind,
-            classification: mediaKind,
-            mediaKind,
+            type: tile.kind,
+            classification: tile.kind,
+            mediaKind: tile.kind,
             thumbUrl,
             text,
             date: nlDate(id),
@@ -1378,7 +1386,7 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
           } else {
             if (kind === 'repost') continue;
             if (me && author !== me) continue;
-            if (type === 'tweets' && (kind === 'reply' || nlIsReply(article))) continue;
+            if (type === 'tweets' && (kind ? kind === 'reply' : nlIsReply(article))) continue;
             if (type === 'replies' && replyScope === 'fast' && kind && kind !== 'reply') continue;
           }
           P.seen.add(id);

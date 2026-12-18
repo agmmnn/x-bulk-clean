@@ -16,6 +16,7 @@ X is moving accounts to its redesigned web app. This release is about making X B
 - 👤 Fixed X Bulk Clean showing a random suggested account instead of yours in the new layout, mostly in non-English languages.
 - 🧹 In the new layout, Tweets no longer lists your replies, and Replies no longer lists the posts you replied to.
 - 💬 Reposts and translated posts no longer show as "(No text content)" in the new layout.
+- 🎞️ In the new layout, videos in the Photos grid are labeled as videos, and the open post on a post's own page is found too.
 
 ## [1.7.2] - 2026-12-08 ✨
 
