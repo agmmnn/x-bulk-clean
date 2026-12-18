@@ -1,5 +1,22 @@
 # Changelog 📋
 
+## [1.8.0] - 2026-12-19 ✨
+
+X is moving accounts to its redesigned web app. This release is about making X Bulk Clean work properly there.
+
+### Added 🚀
+
+- 🆕 **Better support for X's new layout**: The right account is detected, Tweets, Replies, and Reposts are told apart using X's own post data, and selected items are removed through X's own requests.
+- 🧭 **Every tab in the new layout**: Reposts, Media, Likes, Bookmarks, and Following can now be scanned and cleaned up there too.
+- ⚡ **Faster unfollowing**: Selected accounts are unfollowed directly instead of by clicking through menus, in both layouts.
+- 🩺 **Report a problem**: Settings walks you through copying a short diagnostics report and opening a GitHub issue. The report stays in your browser until you copy it, and holds no posts or messages.
+
+### Fixed 🐛
+
+- 👤 Fixed X Bulk Clean showing a random suggested account instead of yours in the new layout, mostly in non-English languages.
+- 🧹 In the new layout, Tweets no longer lists your replies, and Replies no longer lists the posts you replied to.
+- 💬 Reposts and translated posts no longer show as "(No text content)" in the new layout.
+
 ## [1.7.2] - 2026-12-08 ✨
 
 ### Fixed 🐛

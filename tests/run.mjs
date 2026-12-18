@@ -216,9 +216,159 @@ test('New X layout is detected in account check, scanner, and cleanup worker', (
   assert.ok(sidepanelJs.includes("return { _status: 'new_layout' }"), 'detectAccount must report new_layout instead of logged_out');
   assert.ok(sidepanelJs.includes("lastDetectStatus === 'new_layout'"), 'Panel must render a new_layout account state');
   assert.ok(sidepanelJs.includes("if (newXLayout && !(mode === 'selected' && API_TYPES.has(type)))"), 'Cleanup worker must refuse non-API jobs in the new layout');
-  assert.ok(sidepanelJs.includes("if (P.layout === 'new' && !newLayoutScannable)"), 'Scanner must stop unsupported types in the new layout');
+  assert.ok(!sidepanelJs.includes('NEW_LAYOUT_UNSUPPORTED'), 'Every tab must scan in the new layout');
+  for (const branch of ["if (P.layout === 'new' && type === 'unfollow')", "if (P.layout === 'new' && type === 'media')"]) {
+    assert.ok(sidepanelJs.includes(branch), `Missing new-layout scan branch: ${branch}`);
+  }
+  assert.ok(sidepanelJs.includes('[data-engagement-action="${action}"] button[aria-pressed="true"]'), 'Likes/Bookmarks must use the pressed state, not localized labels');
+  assert.ok(sidepanelJs.includes("const nlContent = article => article.querySelector(':scope > article') || article;"), 'Repost text must be read from the inner post');
   assert.ok(sidepanelJs.includes("!a.parentElement?.closest('article')"), 'New-layout scan must skip nested quoted-post articles');
   assert.ok(sidepanelJs.includes("'[data-testid=\"primaryColumn\"], main article'"), 'waitForPrimaryColumn must also accept the new layout');
+});
+
+test('New-layout account detection ignores "Who to follow" and works in any UI language', () => {
+  const start = sidepanelJs.indexOf('const xWebOwnHandle = () => {');
+  const end = sidepanelJs.indexOf('\n        const xWebOwn = ', start);
+  assert.ok(start > 0 && end > start, 'xWebOwnHandle not found in detectAccount');
+  const fnSrc = sidepanelJs.slice(start, end);
+  // Minimal fake DOM: each node knows which landmark it sits in.
+  const node = (where, attrs) => ({
+    getAttribute: k => attrs[k] ?? null,
+    closest: sel => (where && sel.split(',').map(s => s.trim()).includes(where)) ? {} : null
+  });
+  const run = ({ menuImgs = [], navLinks = [] }) => {
+    const document = {
+      querySelectorAll: sel => sel.startsWith('button[aria-haspopup="menu"]') ? menuImgs : sel.startsWith('nav a') ? navLinks : []
+    };
+    return new Function('document', `${fnSrc}; return xWebOwnHandle();`)(document);
+  };
+  const asideImg = node('aside', { alt: '@PhysicsToday' });
+  const postMenuImg = node('article', { alt: '@someone' });
+  const accountImg = node(null, { alt: '@bie_agi' });
+  const nav = ['/home', '/explore', '/notifications', '/i/chat', '/i/history', '/compose/articles', '/bie_agi'].map(href => node(null, { href, 'aria-label': 'Perfil' }));
+
+  assert.equal(run({ menuImgs: [asideImg, postMenuImg, accountImg], navLinks: nav })?.handle, 'bie_agi');
+  assert.equal(run({ menuImgs: [asideImg, accountImg] })?.source, 'account_menu');
+  const viaNav = run({ menuImgs: [asideImg], navLinks: nav });
+  assert.equal(viaNav?.handle, 'bie_agi', 'Falls back to the nav profile link (language independent)');
+  assert.equal(viaNav?.source, 'nav_profile_link');
+  assert.equal(run({ menuImgs: [asideImg, postMenuImg], navLinks: [nav[0], node('aside', { href: '/PhysicsToday' })] }), null, 'Must not guess from aside or posts');
+  assert.equal(run({ navLinks: [...nav, node(null, { href: '/other' })] }), null, 'Ambiguous nav links must not guess');
+
+  const probe = sidepanelJs.slice(sidepanelJs.indexOf('function diagPageProbe()'), sidepanelJs.indexOf('async function buildDiagnosticsReport()'));
+  assert.equal(sidepanelJs.split('aside img[alt^="@"]').length - 1, probe.split('aside img[alt^="@"]').length - 1,
+    'Only the diagnostics probe may count <aside> avatars; no code may read a handle from them');
+  const menuSel = /button\[aria-haspopup="menu"\] img\[alt\^="@"\]/g;
+  assert.equal((sidepanelJs.match(menuSel) || []).length - (probe.match(menuSel) || []).length, 3, 'detectAccount, scanner, and worker must all use the account menu avatar');
+});
+
+test('Diagnostics log is local, capped, masks handles, and is wired into the panel', async () => {
+  const start = sidepanelJs.indexOf('const DIAG_KEY');
+  const end = sidepanelJs.indexOf('// Runs in the X tab when the user copies diagnostics.');
+  assert.ok(start > 0 && end > start, 'Diagnostics block not found');
+  const store = {};
+  const chrome = { storage: { local: {
+    get: async k => ({ [k]: store[k] }),
+    set: async obj => Object.assign(store, obj)
+  } } };
+  const api = new Function('chrome', `${sidepanelJs.slice(start, end)}; return { diag, diagDetect, maskHandle, flush: () => diagWrite };`)(chrome);
+
+  assert.equal(api.maskHandle('bie_agi'), 'bi****i');
+  assert.equal(api.maskHandle('ab'), 'a**');
+  for (let i = 0; i < 230; i++) api.diag('message', { text: `m${i}` });
+  await api.flush();
+  assert.equal(store.diagLog.length, 200, 'Log is capped at 200 entries');
+  assert.equal(store.diagLog.at(-1).text, 'm229');
+
+  const before = store.diagLog.length;
+  api.diagDetect({ username: 'bie_agi', layout: 'new', detectedVia: 'account_menu' });
+  api.diagDetect({ username: 'bie_agi', layout: 'new', detectedVia: 'account_menu' });
+  await api.flush();
+  const last = store.diagLog.at(-1);
+  assert.equal(last.e, 'account');
+  assert.equal(last.user, 'bi****i');
+  assert.ok(!JSON.stringify(store.diagLog).includes('bie_agi'), 'Full handles must never be stored');
+  assert.equal(store.diagLog.length, Math.min(200, before + 1), 'Unchanged detection results are not logged twice');
+
+  const report = sidepanelHtml.slice(sidepanelHtml.indexOf('id="reportSection"'), sidepanelHtml.indexOf('<div class="settings-about">'));
+  assert.ok(sidepanelHtml.indexOf('About &amp; support') < sidepanelHtml.indexOf('id="reportSection"'), 'Report a problem sits below About & support');
+  assert.ok(report.includes('id="copyDiagnosticsBtn"'), 'Report a problem must start with Copy diagnostics');
+  assert.ok(report.includes('id="openIssueBtn"') && report.includes('issues/new?template=bug_report.yml'), 'Step 2 must open the issue template');
+  assert.ok(report.indexOf('copyDiagnosticsBtn') < report.indexOf('openIssueBtn'), 'Copy comes before opening the issue');
+  assert.ok(fs.existsSync(path.join(ROOT, '.github/ISSUE_TEMPLATE/bug_report.yml')), 'Issue template must exist');
+  for (const ev of ["diag('scan_start'", "diag('scan_end'", "diag('cleanup_start'", "diag('cleanup_end'", "diag('cleanup_refused'", 'diagDetect(info)']) {
+    assert.ok(sidepanelJs.includes(ev), `Missing diagnostics hook: ${ev}`);
+  }
+  assert.ok(sidepanelJs.includes('await chrome.storage.local.remove([DIAG_KEY])'), 'Clear local data must also clear diagnostics');
+});
+
+test('New-layout post tagger classifies posts, replies, and reposts from X\'s own post data', () => {
+  const start = sidepanelJs.indexOf('function installPostTagger() {');
+  const end = sidepanelJs.indexOf('\nasync function injectPostTagger()', start);
+  assert.ok(start > 0 && end > start, 'installPostTagger not found');
+  const src = sidepanelJs.slice(start, end);
+
+  // Fake article whose React fiber chain carries X's timeline result a few levels up.
+  const makePost = (href, tr, { quoted = false } = {}) => {
+    const host = { dataset: {}, getAttribute: k => (k === 'data-href' ? href : null) };
+    const fiber = { memoizedProps: { className: 'x' }, return: { memoizedProps: {}, return: { memoizedProps: tr ? { tweetResults: tr } : {}, return: null } } };
+    return {
+      host,
+      article: {
+        '__reactFiber$test': fiber,
+        parentElement: { closest: () => (quoted ? {} : null) },
+        closest: () => host
+      }
+    };
+  };
+  const result = (restId, shownId, replyTo = null) => ({ rest_id: restId, permalink: { restId: shownId }, result: { rest_id: restId, reply_to_results: replyTo } });
+  const post = makePost('/me/status/100', result('100', '100'));
+  const reply = makePost('/me/status/200', result('200', '200', { rest_id: '100' }));
+  const repost = makePost('/someone/status/300', result('999', '300'));
+  const recycled = makePost('/me/status/400', result('401', '401')); // node reused for another post
+  const noData = makePost('/me/status/500', null);
+  const quoted = makePost('/q/status/600', result('600', '600'), { quoted: true });
+  const all = [post, reply, repost, recycled, noData, quoted];
+
+  // Following cells: props carry { id, is_viewer_follows_user, is_user_follows_viewer }.
+  const makeCell = (href, fields) => {
+    const fiber = { memoizedProps: {}, return: { memoizedProps: fields ? { fields } : {}, return: null } };
+    return { dataset: {}, '__reactFiber$test': fiber, getAttribute: k => (k === 'data-href' ? href : null) };
+  };
+  const followed = makeCell('/ChatGPT', { id: '42', is_viewer_follows_user: true, is_user_follows_viewer: true });
+  const notFollowed = makeCell('/Someone', { id: '43', is_viewer_follows_user: false, is_user_follows_viewer: false });
+  const unreadable = makeCell('/NoData', null);
+
+  const listeners = {};
+  const document = {
+    querySelectorAll: sel => (sel === 'main article' ? all.map(p => p.article) : sel.startsWith('main li') ? [followed, notFollowed, unreadable] : []),
+    addEventListener: (name, fn) => { listeners[name] = fn; }
+  };
+  const window = {};
+  const location = { pathname: '/me' };
+  new Function('window', 'document', 'location', `${src}; return installPostTagger();`)(window, document, location);
+
+  assert.equal(post.host.dataset.xbcKind, 'post');
+  assert.equal(reply.host.dataset.xbcKind, 'reply');
+  assert.equal(repost.host.dataset.xbcKind, 'repost');
+  assert.equal(repost.host.dataset.xbcEntry, '999', 'A repost keeps its own entry ID');
+  assert.equal(repost.host.dataset.xbcShown, '300', 'A repost is identified by the original post ID');
+  assert.equal(recycled.host.dataset.xbcKind, undefined, 'Data for a different post must not tag this node');
+  assert.equal(noData.host.dataset.xbcKind, undefined, 'Posts without readable data stay untagged');
+  assert.equal(quoted.host.dataset.xbcKind, undefined, 'Quoted posts are skipped');
+  assert.equal(typeof listeners['xbc:tag-posts'], 'function', 'Scanner must be able to request a fresh pass');
+  assert.ok(window.__xbcPostTagger, 'Tagger installs once per page');
+  assert.deepEqual({ ...followed.dataset }, { xbcUserId: '42', xbcFollowing: '1', xbcFollowsYou: '1', xbcUserHandle: 'ChatGPT' });
+  assert.equal(notFollowed.dataset.xbcFollowing, '0');
+  assert.equal(unreadable.dataset.xbcUserHandle, undefined, 'Cells without readable data stay untagged');
+
+  // Scanner rules that depend on the tags.
+  assert.ok(sidepanelJs.includes("if (type === 'tweets' && (kind === 'reply' || nlIsReply(article))) continue;"), 'Tweets scan must skip replies');
+  assert.ok(sidepanelJs.includes("if (type === 'replies' && replyScope === 'fast' && kind && kind !== 'reply') continue;"), 'Replies scan must skip the posts being replied to');
+  assert.ok(sidepanelJs.includes("if (kind !== 'repost') continue;"), 'Reposts scan must keep only reposts');
+  assert.ok(sidepanelJs.includes("if (needsKind && !kind && !P.nlTagsMissing) continue;"), 'Untagged posts wait for the next tick instead of being guessed');
+  assert.ok(sidepanelJs.includes("world: 'MAIN'"), 'Tagger must run in the page world to read X\'s post data');
+  assert.equal((sidepanelJs.match(/await injectPostTagger\(\);/g) || []).length, 2, 'Tagger must be injected on scan start and resume');
 });
 
 // 6. X web API cleanup path
@@ -259,6 +409,20 @@ test('API action sends the right GraphQL mutation for each cleanup type', async 
     assert.equal(init.headers.authorization, 'Bearer TEST');
     assert.equal(init.credentials, 'include');
   }
+
+  // Unfollow is X's REST friendships/destroy: user_id when known, else screen_name.
+  const unfollow = loadApiAction('unfollow', () => jsonResponse(200, { screen_name: 'ChatGPT', following: false }));
+  assert.deepEqual(await unfollow.apiAction('chatgpt', { username: 'ChatGPT', userId: '42' }), { ok: true });
+  assert.equal(unfollow.calls[0].url, '/i/api/1.1/friendships/destroy.json');
+  assert.equal(unfollow.calls[0].init.body, 'user_id=42');
+  assert.equal(unfollow.calls[0].init.headers['content-type'], 'application/x-www-form-urlencoded');
+  assert.equal(unfollow.calls[0].init.headers['x-csrf-token'], 'csrf123');
+  await unfollow.apiAction('someone', { username: 'Someone' });
+  assert.equal(unfollow.calls[1].init.body, 'screen_name=Someone');
+  const goneUser = loadApiAction('unfollow', () => jsonResponse(404, { errors: [{ code: 50, message: 'User not found.' }] }));
+  assert.deepEqual(await goneUser.apiAction('x', { username: 'x' }), { ok: true, gone: true });
+  assert.ok(sidepanelJs.includes("const API_TYPES = new Set(['tweets', 'replies', 'media', 'likes', 'bookmarks', 'reposts', 'unfollow']);"), 'Selected unfollows go through the API');
+  assert.ok(sidepanelJs.includes('const result = await apiAction(item.id, item);'), 'The worker must pass the item so unfollow can use its user ID');
 });
 
 test('API action classifies rate limits, gone posts, systemic and item errors', async () => {

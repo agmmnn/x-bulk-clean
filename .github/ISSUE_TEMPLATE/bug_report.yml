@@ -1,0 +1,44 @@
+name: Report a problem
+description: Something doesn't work, or works wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The diagnostics below make most problems quick to find.
+        In X Bulk Clean open **Settings → Copy diagnostics**, then paste it here.
+        It holds no posts or messages, and your handle is masked.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you try, and what went wrong?
+      placeholder: e.g. Scanning Tweets found 0 posts, or it showed the wrong account.
+    validations:
+      required: true
+  - type: dropdown
+    id: tab
+    attributes:
+      label: Which tab?
+      options:
+        - Tweets
+        - Replies
+        - Reposts
+        - Media
+        - Likes
+        - Bookmarks
+        - Following
+        - Account detection / other
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Settings → Copy diagnostics, then paste here.
+      render: text
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot (optional)
+      description: A screenshot of the X tab and the side panel helps a lot. Hide anything private first.

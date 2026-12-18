@@ -55,7 +55,7 @@ let lastDoneResult = null; // { jobId, type, succeeded, failedItems, backup }
 // cleaned up through X's web API, which doesn't depend on the page markup.
 const NEW_LAYOUT_ISSUES_URL = 'https://github.com/agmmnn/x-bulk-clean/issues';
 const NEW_LAYOUT_ACCOUNT_MSG = `X is showing this tab in its new layout, and X Bulk Clean can't read your account from it yet. Support is in progress. Please report it at ${NEW_LAYOUT_ISSUES_URL}.`;
-const NEW_LAYOUT_REPLIES_NOTE = "Scanned in X's new layout, where replies aren't marked. This list includes all your posts from that page, so review it before deleting.";
+const NEW_LAYOUT_REPLIES_NOTE = "Couldn't tell replies from posts in X's new layout, so this list includes all your posts from that page. Review it before deleting.";
 
 const isPermanentType = (type = currentType) => type === 'tweets' || type === 'replies' || type === 'media';
 const isFollowingType = (type = currentType) => type === 'unfollow';
@@ -66,6 +66,102 @@ const selectedMediaScope = () => document.querySelector('input[name="mediaScope"
 const activeMediaScope = () => (viewMode === 'idle' ? selectedMediaScope() : (currentCache('media')?.mediaScope || selectedMediaScope()));
 const isPhotoMediaView = (type = currentType) => type === 'media' && activeMediaScope() === 'photo';
 const selectedSpeed = () => document.querySelector('input[name="cleanupSpeed"]:checked')?.value || 'safe';
+
+// === Local diagnostics ===
+// A short event log kept only in this browser. Nothing is sent anywhere: the
+// user copies it from Settings and pastes it into a GitHub issue. It never holds
+// post text or IDs, and handles are masked.
+const DIAG_KEY = 'diagLog';
+const DIAG_MAX = 200;
+let diagWrite = Promise.resolve();
+let lastDiagDetect = '';
+let lastDiagError = '';
+
+function maskHandle(handle) {
+  const h = String(handle || '');
+  if (!h) return '';
+  if (h.length <= 3) return `${h[0]}**`;
+  return `${h.slice(0, 2)}${'*'.repeat(Math.min(6, h.length - 3))}${h.slice(-1)}`;
+}
+
+function diag(event, data = {}) {
+  const entry = { t: Date.now(), e: event };
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined || v === null || v === '') continue;
+    entry[k] = typeof v === 'string' ? v.slice(0, 300) : v;
+  }
+  diagWrite = diagWrite.then(async () => {
+    const stored = await chrome.storage.local.get(DIAG_KEY);
+    const log = Array.isArray(stored[DIAG_KEY]) ? stored[DIAG_KEY] : [];
+    log.push(entry);
+    if (log.length > DIAG_MAX) log.splice(0, log.length - DIAG_MAX);
+    await chrome.storage.local.set({ [DIAG_KEY]: log });
+  }).catch(() => {});
+}
+
+function diagDetect(result) {
+  const summary = result?.username
+    ? { status: 'ok', layout: result.layout, via: result.detectedVia, user: maskHandle(result.username) }
+    : { status: result?._status || 'no_tab', error: result?._error };
+  const key = JSON.stringify(summary);
+  if (key === lastDiagDetect) return; // only log changes; detection runs often
+  lastDiagDetect = key;
+  diag('account', summary);
+}
+
+// Runs in the X tab when the user copies diagnostics. Page structure only.
+function diagPageProbe() {
+  const reservedPath = /^(home|explore|notifications|messages|i|search|compose|settings)$/i;
+  const parts = location.pathname.split('/');
+  if (parts[1] && !reservedPath.test(parts[1])) parts[1] = '<user>';
+  const scripts = Array.from(document.scripts).map(s => s.src || '');
+  const outside = sel => Array.from(document.querySelectorAll(sel)).filter(el => !el.closest('main, aside, article')).length;
+  return {
+    path: parts.join('/'),
+    lang: document.documentElement.lang || '',
+    width: window.innerWidth,
+    hidden: document.hidden,
+    classicMarkup: !!document.querySelector('[data-testid="primaryColumn"]'),
+    xWebScripts: scripts.filter(s => /\/x-web\//.test(s)).length,
+    xWebLoggedOut: scripts.some(s => /\/x-web\/.*logged-out/.test(s)),
+    classicTweets: document.querySelectorAll('article[data-testid="tweet"]').length,
+    mainArticles: document.querySelectorAll('main article').length,
+    accountMenuAvatars: outside('button[aria-haspopup="menu"] img[alt^="@"]'),
+    asideAvatars: document.querySelectorAll('aside img[alt^="@"]').length,
+    profileLinkLabel: !!document.querySelector('[data-testid="AppTabBar_Profile_Link"], a[aria-label="Profile"]'),
+    navLinks: document.querySelectorAll('nav a[href^="/"]').length,
+    csrfCookie: /(?:^|;\s*)ct0=/.test(document.cookie)
+  };
+}
+
+async function buildDiagnosticsReport() {
+  const manifest = chrome.runtime.getManifest?.() || {};
+  const stored = await chrome.storage.local.get(DIAG_KEY);
+  const log = Array.isArray(stored[DIAG_KEY]) ? stored[DIAG_KEY] : [];
+  const tab = await findActiveXTab().catch(() => null);
+  let page = null;
+  if (tab) {
+    try {
+      const res = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: diagPageProbe });
+      page = res?.[0]?.result || null;
+    } catch (err) {
+      page = { error: err?.message || 'probe failed' };
+    }
+  }
+  const chrome_ = (navigator.userAgent.match(/Chrome\/[\d.]+/) || [''])[0];
+  const fmt = obj => Object.entries(obj || {}).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
+  const lines = [
+    'X Bulk Clean diagnostics',
+    `version: ${manifest.version || '?'} · ${chrome_} · ${navigator.platform || ''} · ui ${navigator.language || ''}`,
+    `generated: ${new Date().toISOString()}`,
+    `panel: view=${viewMode} type=${currentType} account=${activeAccount?.username ? maskHandle(activeAccount.username) : lastDetectStatus || 'none'}`,
+    `x tab: ${tab ? fmt(page) : 'no X tab open'}`,
+    '',
+    `events (${log.length}, oldest first):`,
+    ...log.map(({ t, e, ...rest }) => `${new Date(t).toISOString().slice(5, 19).replace('T', ' ')} ${e} ${fmt(rest)}`.trimEnd())
+  ];
+  return lines.join('\n');
+}
 
 function typeNoun(type, count = 2) {
   const one = count === 1;
@@ -398,22 +494,36 @@ async function detectAccount(tab) {
         const isNewLayout = !document.querySelector('[data-testid="primaryColumn"], article[data-testid="tweet"]')
           && (xWebScripts.length > 0 || !!document.querySelector('main article'));
         const newLayoutLoggedOut = xWebScripts.some(src => /logged-out/.test(src));
-        let newLayoutHandle = null;
-        if (isNewLayout && !newLayoutLoggedOut) {
-          // Best effort: the signed-in avatar in the nav/header uses alt="@handle".
-          const navAvatar = document.querySelector('nav img[alt^="@"], header img[alt^="@"], aside img[alt^="@"]');
-          const h = (navAvatar?.getAttribute('alt') || '').slice(1);
-          if (/^[A-Za-z0-9_]{1,15}$/.test(h)) newLayoutHandle = h;
-        }
+        // Signed-in account in the new layout, independent of the UI language.
+        // Never read avatars from <aside> or posts: "Who to follow" and timeline
+        // avatars use the same alt="@handle" markup.
+        const xWebOwnHandle = () => {
+          const valid = h => /^[A-Za-z0-9_]{1,15}$/.test(h || '') && !/^(home|explore|notifications|messages|i|search|compose|settings|login|signup|jobs|tos|privacy)$/i.test(h);
+          for (const img of document.querySelectorAll('button[aria-haspopup="menu"] img[alt^="@"]')) {
+            if (img.closest('main, aside, article, [role="dialog"]')) continue;
+            const h = img.getAttribute('alt').slice(1);
+            if (valid(h)) return { handle: h, source: 'account_menu', avatar: img };
+          }
+          const navHandles = new Set();
+          for (const a of document.querySelectorAll('nav a[href^="/"]')) {
+            if (a.closest('main, aside')) continue;
+            const m = (a.getAttribute('href') || '').match(/^\/([A-Za-z0-9_]{1,15})\/?$/);
+            if (m && valid(m[1])) navHandles.add(m[1]);
+          }
+          if (navHandles.size === 1) return { handle: [...navHandles][0], source: 'nav_profile_link', avatar: null };
+          return null;
+        };
+        const xWebOwn = (isNewLayout && !newLayoutLoggedOut) ? xWebOwnHandle() : null;
+        const newLayoutHandle = xWebOwn?.handle || null;
 
         const domUsername =
-          (/^[A-Za-z0-9_]{1,15}$/.test(hrefHandle) && !reserved.test(hrefHandle)) ? hrefHandle
-            : switcherAvatarHandle
-              || dashAvatarHandle
-              || textHandle
-              || composerAvatarHandle
-              || newLayoutHandle
-              || null;
+          newLayoutHandle
+            || ((/^[A-Za-z0-9_]{1,15}$/.test(hrefHandle) && !reserved.test(hrefHandle)) ? hrefHandle : null)
+            || switcherAvatarHandle
+            || dashAvatarHandle
+            || textHandle
+            || composerAvatarHandle
+            || null;
 
         const hasLoginPrompt = newLayoutLoggedOut || !!document.querySelector('[data-testid="loginButton"], a[href="/i/flow/login"]');
         const stateUser = readInitialStateUser();
@@ -426,13 +536,18 @@ async function detectAccount(tab) {
           return { _status: (!hasLoginPrompt && !hasNav) ? 'loading' : 'logged_out' };
         }
 
-        const avatar = switcher?.querySelector('img[src]') || dashBtn?.querySelector('img[src]') || link?.querySelector('img[src]');
+        const avatar = switcher?.querySelector('img[src]') || dashBtn?.querySelector('img[src]') || link?.querySelector('img[src]')
+          || (xWebOwn?.avatar?.getAttribute('src') ? xWebOwn.avatar : null);
         const rawAvatar = avatar?.currentSrc || avatar?.src || (stateMatchesDom ? stateUser.profile_image_url_https : '') || '';
         const avatarUrl = rawAvatar ? rawAvatar.replace(/_normal(\.[a-z]+)$/i, '_200x200$1') : '';
         const alt = (avatar?.alt || '').trim();
         const displayName =
-          (alt && !/^(image|profile photo)$/i.test(alt) ? alt : '')
+          (alt && !alt.startsWith('@') && !/^(image|profile photo)$/i.test(alt) ? alt : '')
           || texts.find(text => text !== `@${username}` && !text.startsWith('@') && text.length <= 60)
+          || Array.from(xWebOwn?.avatar?.closest('button')?.querySelectorAll('*') || [])
+            .filter(el => el.children.length === 0)
+            .map(el => (el.textContent || '').trim())
+            .find(text => text && !text.startsWith('@') && text.length <= 60)
           || (stateMatchesDom ? stateUser.name : '')
           || username;
 
@@ -468,8 +583,18 @@ async function detectAccount(tab) {
           if (domFollowers != null) followers = domFollowers;
         }
 
+        const detectedVia = newLayoutHandle ? xWebOwn.source
+          : (/^[A-Za-z0-9_]{1,15}$/.test(hrefHandle) && !reserved.test(hrefHandle)) ? 'profile_link'
+            : switcherAvatarHandle ? 'account_switcher'
+              : dashAvatarHandle ? 'dash_button'
+                : textHandle ? 'switcher_text'
+                  : composerAvatarHandle ? 'composer'
+                    : 'initial_state';
+
         return {
           username,
+          layout: isNewLayout ? 'new' : 'classic',
+          detectedVia,
           displayName,
           avatarUrl,
           verified,
@@ -497,9 +622,12 @@ async function detectAccount(tab) {
       info.stats = merged.stats;
       scheduleSessionSave();
     }
+    diagDetect(info);
     return info;
   } catch (err) {
-    return { _status: 'error', _error: err?.message || 'Could not access X tab' };
+    const failed = { _status: 'error', _error: err?.message || 'Could not access X tab' };
+    diagDetect(failed);
+    return failed;
   }
 }
 
@@ -678,6 +806,8 @@ async function openX() {
 }
 
 function showError(msg) {
+  if (msg && msg !== lastDiagError) diag('message', { text: msg });
+  lastDiagError = msg || '';
   const el = $('errorBanner');
   el.textContent = msg || '';
   el.hidden = !msg;
@@ -721,6 +851,87 @@ async function ensurePreviewPage(type, scopeOverride = null) {
   return chrome.tabs.get(activeTab.id);
 }
 
+// Runs in the page's own JS world (world: 'MAIN'). X's new layout has no reply or repost
+// markers in its HTML, but each post's React props carry X's own data for it. This copies
+// what the scanner needs onto the post's DOM node as data-xbc-* attributes, which the
+// scanner (in the extension's isolated world) can read. The scanner asks for a fresh pass
+// by dispatching "xbc:tag-posts"; dispatchEvent is synchronous, so tags are ready on return.
+function installPostTagger() {
+  if (window.__xbcPostTagger) return true;
+  const fiberOf = el => {
+    const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+    return key ? el[key] : null;
+  };
+  // The nearest timeline result for this post: { rest_id, permalink: { restId }, result: { reply_to_results } }.
+  // rest_id is the timeline entry (a repost's own ID); permalink.restId is the post shown.
+  const tweetResultsFor = article => {
+    let fiber = fiberOf(article);
+    for (let i = 0; i < 40 && fiber; i++, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (!props || typeof props !== 'object') continue;
+      for (const tr of [props.tweetResults, props.timelineTweet?.tweet_results]) {
+        if (tr && typeof tr.rest_id === 'string' && tr.result && typeof tr.result === 'object' && 'reply_to_results' in tr.result) return tr;
+      }
+    }
+    return null;
+  };
+  const tagPosts = () => {
+    for (const article of document.querySelectorAll('main article')) {
+      if (article.parentElement?.closest('article')) continue; // quoted post
+      const host = article.closest('[data-href*="/status/"]') || article;
+      const shownId = (host.getAttribute('data-href') || location.pathname).match(/\/status\/(\d+)/)?.[1] || '';
+      if (!shownId || (host.dataset.xbcShown === shownId && host.dataset.xbcKind)) continue;
+      let tr = null;
+      try { tr = tweetResultsFor(article); } catch (_) {}
+      const resultShownId = tr?.permalink?.restId || tr?.rest_id;
+      if (!tr || resultShownId !== shownId) {
+        delete host.dataset.xbcKind; // recycled node or unreadable data: leave untagged
+        continue;
+      }
+      host.dataset.xbcKind = tr.rest_id !== shownId ? 'repost' : tr.result.reply_to_results ? 'reply' : 'post';
+      host.dataset.xbcEntry = tr.rest_id;
+      host.dataset.xbcShown = shownId;
+    }
+  };
+  // People lists (Following): the cell's props carry { id, is_viewer_follows_user, is_user_follows_viewer }.
+  const followFieldsFor = cell => {
+    let fiber = fiberOf(cell);
+    for (let i = 0; i < 30 && fiber; i++, fiber = fiber.return) {
+      const fields = fiber.memoizedProps?.fields;
+      if (fields && typeof fields.id === 'string' && typeof fields.is_viewer_follows_user === 'boolean') return fields;
+    }
+    return null;
+  };
+  const tagPeople = () => {
+    for (const cell of document.querySelectorAll('main li [role="link"][data-href]')) {
+      const handle = (cell.getAttribute('data-href') || '').match(/^\/([A-Za-z0-9_]{1,15})$/)?.[1];
+      if (!handle || cell.dataset.xbcUserHandle === handle) continue;
+      let fields = null;
+      try { fields = followFieldsFor(cell); } catch (_) {}
+      if (!fields) continue;
+      cell.dataset.xbcUserId = fields.id;
+      cell.dataset.xbcFollowing = fields.is_viewer_follows_user ? '1' : '0';
+      cell.dataset.xbcFollowsYou = fields.is_user_follows_viewer ? '1' : '0';
+      cell.dataset.xbcUserHandle = handle;
+    }
+  };
+  const tagAll = () => { tagPosts(); tagPeople(); };
+  document.addEventListener('xbc:tag-posts', tagAll);
+  window.__xbcPostTagger = { tagPosts, tagPeople };
+  tagAll();
+  return true;
+}
+
+async function injectPostTagger() {
+  if (!activeTab) return false;
+  try {
+    const res = await chrome.scripting.executeScript({ target: { tabId: activeTab.id }, func: installPostTagger, world: 'MAIN' });
+    return !!res?.[0]?.result;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function executeInTab(func, args = []) {
   if (!activeTab) return null;
   try {
@@ -742,9 +953,6 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   // X's new (x-web) layout has no data-testid attributes. Only Tweets/Replies can be read from it so far.
   const isNewXLayout = () => !document.querySelector('[data-testid="primaryColumn"], article[data-testid="tweet"]')
     && (Array.from(document.scripts).some(s => /\/x-web\/x-web\/entry-client/.test(s.src || '')) || !!document.querySelector('main article'));
-  const newLayoutScannable = type === 'tweets' || type === 'replies';
-  const NEW_LAYOUT_UNSUPPORTED = "X is showing this tab in its new layout. X Bulk Clean can only scan Tweets and Replies there for now.";
-  if (isNewXLayout() && !newLayoutScannable) return { ok: false, error: NEW_LAYOUT_UNSUPPORTED };
 
   const parseCountText = (raw) => {
     const s = (raw || '').trim().replace(/\u00a0/g, ' ');
@@ -814,7 +1022,10 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     emptyCycles: 0,
     startedAt: Date.now(),
     lastAddedAt: Date.now(),
-    layout: isNewXLayout() ? 'new' : 'classic'
+    layout: isNewXLayout() ? 'new' : 'classic',
+    // New layout: how many ticks saw posts but could read none of X's post data.
+    nlUntaggedTicks: 0,
+    nlTagsMissing: false
   };
 
   const ownHandle = () => {
@@ -824,6 +1035,20 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     const avatarEl = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"] [data-testid^="UserAvatar-Container-"], [data-testid="DashButton_ProfileIcon_Link"] [data-testid^="UserAvatar-Container-"]');
     const fromAvatar = (avatarEl?.getAttribute('data-testid') || '').replace(/^UserAvatar-Container-/, '').toLowerCase();
     if (fromAvatar && /^[a-z0-9_]{1,15}$/.test(fromAvatar)) return fromAvatar;
+    // New layout: the account menu avatar, else the single profile link in the nav.
+    // Never <aside> ("Who to follow") or post avatars. Language independent.
+    for (const img of document.querySelectorAll('button[aria-haspopup="menu"] img[alt^="@"]')) {
+      if (img.closest('main, aside, article, [role="dialog"]')) continue;
+      const h = (img.getAttribute('alt') || '').slice(1).toLowerCase();
+      if (/^[a-z0-9_]{1,15}$/.test(h)) return h;
+    }
+    const navHandles = new Set();
+    for (const a of document.querySelectorAll('nav a[href^="/"]')) {
+      if (a.closest('main, aside')) continue;
+      const m = (a.getAttribute('href') || '').toLowerCase().match(/^\/([a-z0-9_]{1,15})\/?$/);
+      if (m && !/^(home|explore|notifications|messages|i|search|compose|settings|login|signup|jobs|tos|privacy)$/.test(m[1])) navHandles.add(m[1]);
+    }
+    if (navHandles.size === 1) return [...navHandles][0];
     return (account?.username || '').toLowerCase() || null;
   };
   const me = ownHandle();
@@ -927,18 +1152,24 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
   const nlAuthor = article => {
     const fromPath = nlStatusPath(article).match(/^\/([A-Za-z0-9_]{1,15})\/status\//)?.[1];
     if (fromPath) return fromPath.toLowerCase();
-    for (const a of article.querySelectorAll('a[href^="/"]')) {
-      if (a.closest('article') !== article) continue;
+    for (const a of nlOwn(article, 'a[href^="/"]')) {
       const t = (a.textContent || '').trim();
       if (/^@[A-Za-z0-9_]{1,15}$/.test(t)) return t.slice(1).toLowerCase();
     }
     return null;
   };
-  const nlOwn = (article, selector) => Array.from(article.querySelectorAll(selector)).filter(el => el.closest('article') === article);
+  // A repost is an outer "You reposted" frame whose content is a direct child <article>.
+  // Quoted posts sit deeper inside the content, so they are never a direct child.
+  const nlContent = article => article.querySelector(':scope > article') || article;
+  const nlOwn = (article, selector) => {
+    const content = nlContent(article);
+    return Array.from(content.querySelectorAll(selector)).filter(el => el.closest('article') === content);
+  };
   const nlDate = id => {
     try { return new Date(Number((BigInt(id) >> 22n) + 1288834974657n)).toISOString(); } catch (_) { return ''; }
   };
-  const nlText = article => nlOwn(article, 'div[dir="auto"][lang]')[0]?.textContent || '';
+  // The post body is the element whose id ends in "-text"; X's translations drop the lang attribute.
+  const nlText = article => (nlOwn(article, '[id$="-text"]')[0] || nlOwn(article, 'div[dir="auto"][lang]')[0])?.textContent || '';
   const nlLikeButton = article => nlOwn(article, '[data-engagement-action="like"] button')[0] || null;
   const nlLikes = article => {
     const btn = nlLikeButton(article);
@@ -946,21 +1177,29 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     const exact = (btn.getAttribute('aria-label') || '').match(/^\s*([\d.,\s]+)/)?.[1]?.replace(/[^\d]/g, '');
     return exact ? Number(exact) : parseCountText(btn.textContent || '');
   };
-  const nlIsReply = article => /Replying to\s+@/i.test((article.textContent || '').slice(0, 300));
-  const nlItem = (article, id, author) => {
+  const nlIsReply = article => /Replying to\s+@/i.test((nlContent(article).textContent || '').slice(0, 300));
+  // 'post' | 'reply' | 'repost', from X's own post data (see installPostTagger), or null.
+  const nlKind = (article, id) => {
+    const host = article.closest('[data-href*="/status/"]') || article;
+    return host.dataset.xbcShown === id ? (host.dataset.xbcKind || null) : null;
+  };
+  const nlRequestTags = () => {
+    try { document.dispatchEvent(new CustomEvent('xbc:tag-posts')); } catch (_) {}
+  };
+  const nlItem = (article, id, author, kind = null) => {
     const text = nlText(article);
-    const reply = nlIsReply(article);
+    const reply = kind === 'reply' || nlIsReply(article);
     const avatar = nlOwn(article, '.x-avatar img[src], img[src*="profile_images"]')[0];
     const rawAvatar = avatar?.getAttribute('src') || '';
     return {
       id,
-      type: reply ? 'reply' : type === 'replies' ? 'post' : 'tweet',
+      type: type === 'likes' ? 'like' : type === 'bookmarks' ? 'bookmark' : kind === 'repost' ? 'repost' : reply ? 'reply' : type === 'replies' ? 'post' : 'tweet',
       classification: type === 'replies' ? (reply ? 'definite' : 'standalone') : type,
       text,
       date: nlDate(id),
       author: author || me || '',
       avatarUrl: rawAvatar && !rawAvatar.includes('default_profile') ? rawAvatar : '',
-      replyingTo: reply ? ((article.textContent || '').slice(0, 300).match(/Replying to\s+(@[A-Za-z0-9_]{1,15})/i)?.[1] || '') : '',
+      replyingTo: reply ? ((nlContent(article).textContent || '').slice(0, 300).match(/Replying to\s+(@[A-Za-z0-9_]{1,15})/i)?.[1] || '') : '',
       url: `/${author || me || ''}/status/${id}`,
       likes: nlLikes(article),
       hasMedia: nlOwn(article, 'video, img[src*="pbs.twimg.com/media/"], img[src*="video_thumb"]').length > 0,
@@ -1015,23 +1254,150 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     try {
       let added = 0;
       if (P.layout !== 'new' && isNewXLayout()) P.layout = 'new';
-      if (P.layout === 'new' && !newLayoutScannable) {
-        finish(NEW_LAYOUT_UNSUPPORTED, false);
-        return;
-      }
       const scopeRoot = document.querySelector('[data-testid="primaryColumn"]') || (P.layout === 'new' && document.querySelector('main')) || document;
-      if (P.layout === 'new') {
-        // Reply markers aren't exposed in the new layout yet, so the Replies scan keeps
-        // every own post it sees (classified as reply when detectable, else standalone).
+      if (P.layout === 'new' && type === 'unfollow') {
+        // People cells: div[role=link][data-href="/handle"]. Follow state comes from X's own
+        // data (installPostTagger), else from the "Following" button, which opens the unfollow dialog.
+        nlRequestTags();
+        for (const cell of scopeRoot.querySelectorAll('li [role="link"][data-href]')) {
+          const username = (cell.getAttribute('data-href') || '').match(/^\/([A-Za-z0-9_]{1,15})$/)?.[1];
+          const id = username?.toLowerCase();
+          if (!id || P.seen.has(id)) continue;
+          const tagged = cell.dataset.xbcUserHandle === username;
+          const following = tagged ? cell.dataset.xbcFollowing === '1' : !!cell.querySelector('button[aria-haspopup="dialog"]');
+          if (!following) continue;
+          const displayName = Array.from(cell.querySelectorAll('a[href]'))
+            .filter(a => (a.getAttribute('href') || '').replace(/^\//, '').split(/[/?#]/)[0].toLowerCase() === id)
+            .map(a => (a.textContent || '').trim())
+            .find(t => t && !t.startsWith('@')) || username;
+          const bio = Array.from(cell.querySelectorAll('[dir="auto"]'))
+            .filter(el => !el.closest('a, button'))
+            .map(el => (el.textContent || '').trim())
+            .filter(Boolean)
+            .at(-1) || '';
+          const avatar = Array.from(cell.querySelectorAll('img[src*="profile_images"]'))
+            .find(img => (img.getAttribute('alt') || '').toLowerCase() === `@${id}`) || cell.querySelector('img[src*="profile_images"]');
+          const avatarUrl = avatar?.getAttribute('src') || '';
+          P.seen.add(id);
+          P.items.push({
+            id,
+            type: 'account',
+            classification: 'unfollow',
+            text: `${displayName} @${username}`,
+            displayName,
+            username,
+            userId: tagged ? (cell.dataset.xbcUserId || '') : '',
+            bio,
+            avatarUrl,
+            followsYou: tagged && cell.dataset.xbcFollowsYou === '1',
+            noAvatar: !avatarUrl || /default_profile/i.test(avatarUrl),
+            date: '',
+            author: username,
+            url: `/${username}`,
+            likes: 0,
+            hasMedia: false,
+            hasLinks: false,
+            replyingTo: '',
+            layout: 'new',
+            selected: false,
+            discoveredAt: Date.now()
+          });
+          added++;
+        }
+      } else if (P.layout === 'new' && type === 'media') {
+        // The Media tab is a grid of tiles (<a href="/user/status/ID/photo/1"><img>). The page is
+        // already filtered to photos or videos (?filter=), so the tile kind follows the scope.
+        // Timeline-style posts with media are read too, in case X renders them that way.
+        const mediaKind = replyScope === 'video' ? 'video' : 'photo';
+        const tiles = new Map();
+        for (const a of scopeRoot.querySelectorAll('a[href*="/status/"]')) {
+          if (a.closest('article')) continue;
+          const m = (a.getAttribute('href') || '').match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)/);
+          const img = a.querySelector('img[src]');
+          const video = a.querySelector('video');
+          if (!m || (!img && !video)) continue;
+          if (!tiles.has(m[2])) tiles.set(m[2], { author: m[1].toLowerCase(), img, video, text: (img?.getAttribute('alt') || '').trim() });
+        }
         for (const article of nlTopArticles(scopeRoot)) {
           const id = nlTweetId(article);
-          if (!id || P.seen.has(id)) continue;
-          const author = nlAuthor(article);
-          if (me && author !== me) continue;
-          if (type === 'tweets' && nlIsReply(article)) continue;
+          if (!id || tiles.has(id)) continue;
+          const video = nlOwn(article, 'video')[0];
+          const img = nlOwn(article, 'img[src*="pbs.twimg.com/media/"], img[src*="video_thumb"]')[0];
+          if (!video && !img) continue;
+          tiles.set(id, { author: nlAuthor(article), img, video, text: nlText(article) });
+        }
+        for (const [id, tile] of tiles) {
+          if (P.seen.has(id)) continue;
+          if (me && tile.author !== me) continue;
+          const thumbUrl = tile.video?.getAttribute('poster') || tile.img?.getAttribute('src') || '';
+          const text = /^(image|photo|video|görsel|resim|fotoğraf|imagen|bild)$/i.test(tile.text) ? '' : tile.text;
           P.seen.add(id);
-          P.items.push(nlItem(article, id, author));
+          P.items.push({
+            id,
+            type: mediaKind,
+            classification: mediaKind,
+            mediaKind,
+            thumbUrl,
+            text,
+            date: nlDate(id),
+            author: tile.author || me || '',
+            replyingTo: '',
+            url: `/${tile.author || me || ''}/status/${id}`,
+            likes: 0,
+            hasMedia: true,
+            hasLinks: false,
+            layout: 'new',
+            selected: false,
+            discoveredAt: Date.now()
+          });
           added++;
+        }
+      } else if (P.layout === 'new') {
+        // The new layout has no reply/repost markers in its HTML: the Posts tab also lists
+        // replies, and the Replies tab shows the posts being replied to. Each post is
+        // classified from X's own data instead (installPostTagger). Likes and Bookmarks use
+        // the pressed state of the post's own like/bookmark button.
+        nlRequestTags();
+        const needsKind = type === 'tweets' || type === 'replies' || type === 'reposts';
+        const articles = nlTopArticles(scopeRoot);
+        let tagged = 0;
+        for (const article of articles) {
+          const id = nlTweetId(article);
+          if (!id || P.seen.has(id)) continue;
+          const kind = nlKind(article, id);
+          if (kind) tagged++;
+          if (needsKind && !kind && !P.nlTagsMissing) continue; // not readable yet; try again next tick
+          const author = nlAuthor(article);
+          if (type === 'likes' || type === 'bookmarks') {
+            const action = type === 'likes' ? 'like' : 'bookmark';
+            if (!nlOwn(article, `[data-engagement-action="${action}"] button[aria-pressed="true"]`).length) continue;
+          } else if (type === 'reposts') {
+            // Only your reposts are listed on your Reposts page. The ID is the original post's,
+            // which is what undoing a repost needs.
+            if (kind !== 'repost') continue;
+          } else {
+            if (kind === 'repost') continue;
+            if (me && author !== me) continue;
+            if (type === 'tweets' && (kind === 'reply' || nlIsReply(article))) continue;
+            if (type === 'replies' && replyScope === 'fast' && kind && kind !== 'reply') continue;
+          }
+          P.seen.add(id);
+          P.items.push(nlItem(article, id, author, kind));
+          added++;
+        }
+        if (!needsKind || P.nlTagsMissing || tagged || P.seen.size) {
+          P.nlUntaggedTicks = 0;
+        } else if (articles.length) {
+          // Posts are on screen but X's data can't be read (X changed something). Tweets and
+          // Replies fall back to listing every own post with a warning; Reposts can't be told apart.
+          P.nlUntaggedTicks++;
+          if (P.nlUntaggedTicks >= 10) {
+            if (type === 'reposts') {
+              finish("Couldn't read reposts in X's new layout. Please report it from Settings → Report a problem.", false);
+              return;
+            }
+            P.nlTagsMissing = true;
+          }
         }
       } else if (type === 'unfollow') {
         for (const cell of scopeRoot.querySelectorAll('[data-testid="UserCell"]')) {
@@ -1230,6 +1596,7 @@ function readPreviewState(sinceIndex = 0) {
     rateLimitSec: P.rateLimitUntil > Date.now() ? Math.ceil((P.rateLimitUntil - Date.now()) / 1000) : 0,
     count: P.items.length,
     layout: P.layout || 'classic',
+    nlTagsMissing: !!P.nlTagsMissing,
     newItems: P.items.slice(sinceIndex)
   };
 }
@@ -1276,7 +1643,8 @@ function readCleanupState() {
     activeMs,
     historyPersisted: !!X.historyPersisted,
     historySaveError: X.historySaveError || null,
-    via: X.via || 'dom'
+    via: X.via || 'dom',
+    apiBearerSource: X.apiBearerSource || null
   };
 }
 
@@ -1294,9 +1662,9 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   const newXLayout = !document.querySelector('[data-testid="primaryColumn"], article[data-testid="tweet"]')
     && (Array.from(document.scripts).some(s => /\/x-web\/x-web\/entry-client/.test(s.src || '')) || !!document.querySelector('main article'));
   // Selected-item jobs run through X's own web API (layout-independent), so they work there.
-  const API_TYPES = new Set(['tweets', 'replies', 'media', 'likes', 'bookmarks', 'reposts']);
+  const API_TYPES = new Set(['tweets', 'replies', 'media', 'likes', 'bookmarks', 'reposts', 'unfollow']);
   if (newXLayout && !(mode === 'selected' && API_TYPES.has(type))) {
-    return { ok: false, error: "X is showing this tab in its new layout. There, scan first and delete the posts you select. Delete all and Following cleanup aren't supported in this layout yet. Nothing was changed." };
+    return { ok: false, error: "X is showing this tab in its new layout. There, scan first and clean up the items you select. Removing everything without a scan isn't supported in this layout yet. Nothing was changed." };
   }
   if (window.__xbcPreview?.interval) clearInterval(window.__xbcPreview.interval);
   window.__xbcPreview?.style?.remove();
@@ -1355,6 +1723,20 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     const avatarEl = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"] [data-testid^="UserAvatar-Container-"], [data-testid="DashButton_ProfileIcon_Link"] [data-testid^="UserAvatar-Container-"]');
     const fromAvatar = (avatarEl?.getAttribute('data-testid') || '').replace(/^UserAvatar-Container-/, '').toLowerCase();
     if (fromAvatar && /^[a-z0-9_]{1,15}$/.test(fromAvatar)) return fromAvatar;
+    // New layout: the account menu avatar, else the single profile link in the nav.
+    // Never <aside> ("Who to follow") or post avatars. Language independent.
+    for (const img of document.querySelectorAll('button[aria-haspopup="menu"] img[alt^="@"]')) {
+      if (img.closest('main, aside, article, [role="dialog"]')) continue;
+      const h = (img.getAttribute('alt') || '').slice(1).toLowerCase();
+      if (/^[a-z0-9_]{1,15}$/.test(h)) return h;
+    }
+    const navHandles = new Set();
+    for (const a of document.querySelectorAll('nav a[href^="/"]')) {
+      if (a.closest('main, aside')) continue;
+      const m = (a.getAttribute('href') || '').toLowerCase().match(/^\/([a-z0-9_]{1,15})\/?$/);
+      if (m && !/^(home|explore|notifications|messages|i|search|compose|settings|login|signup|jobs|tos|privacy)$/.test(m[1])) navHandles.add(m[1]);
+    }
+    if (navHandles.size === 1) return [...navHandles][0];
     return (account?.username || '').toLowerCase() || null;
   };
   const me = ownHandle();
@@ -1507,7 +1889,12 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     media: { op: 'DeleteTweet', vars: id => ({ tweet_id: id, dark_request: false }) },
     reposts: { op: 'DeleteRetweet', vars: id => ({ source_tweet_id: id, dark_request: false }) },
     likes: { op: 'UnfavoriteTweet', vars: id => ({ tweet_id: id }) },
-    bookmarks: { op: 'DeleteBookmark', vars: id => ({ tweet_id: id }) }
+    bookmarks: { op: 'DeleteBookmark', vars: id => ({ tweet_id: id }) },
+    // Unfollow is a REST call. user_id comes from X's own data when it was readable.
+    unfollow: {
+      rest: '/i/api/1.1/friendships/destroy.json',
+      body: (id, item) => (item?.userId ? `user_id=${encodeURIComponent(item.userId)}` : `screen_name=${encodeURIComponent(item?.username || id)}`)
+    }
   };
   const xApi = { bearer: null, queryIds: {}, ready: null };
   const discoverApi = () => {
@@ -1566,24 +1953,33 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   };
   const csrfToken = () => document.cookie.match(/(?:^|;\s*)ct0=([^;]+)/)?.[1] || '';
   // Returns { ok } | { ok, gone } | { rateLimited, resetAt } | { systemic, error } | { error }
-  const apiAction = async id => {
+  const apiAction = async (id, item = null) => {
     const spec = API_OPS[type];
-    const queryId = xApi.queryIds[spec.op];
+    const headers = {
+      authorization: `Bearer ${xApi.bearer}`,
+      'x-csrf-token': csrfToken(),
+      'x-twitter-auth-type': 'OAuth2Session',
+      'x-twitter-active-user': 'yes',
+      'x-twitter-client-language': document.documentElement.lang || 'en'
+    };
     let res;
     try {
-      res = await fetch(`/i/api/graphql/${queryId}/${spec.op}`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          authorization: `Bearer ${xApi.bearer}`,
-          'content-type': 'application/json',
-          'x-csrf-token': csrfToken(),
-          'x-twitter-auth-type': 'OAuth2Session',
-          'x-twitter-active-user': 'yes',
-          'x-twitter-client-language': document.documentElement.lang || 'en'
-        },
-        body: JSON.stringify({ variables: spec.vars(id), queryId })
-      });
+      if (spec.rest) {
+        res = await fetch(spec.rest, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
+          body: spec.body(id, item)
+        });
+      } else {
+        const queryId = xApi.queryIds[spec.op];
+        res = await fetch(`/i/api/graphql/${queryId}/${spec.op}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({ variables: spec.vars(id), queryId })
+        });
+      }
     } catch (err) {
       return { error: err?.message || 'Network error' };
     }
@@ -1596,8 +1992,8 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       return { rateLimited: true, resetAt: reset > Date.now() ? reset : Date.now() + 15 * 60 * 1000 };
     }
     if (res.ok && !errors.length) return { ok: true };
-    // 144 / 34: the post no longer exists, which is the outcome the user asked for.
-    if (codes.includes(144) || codes.includes(34)) return { ok: true, gone: true };
+    // 144 / 34 / 50: the post or account no longer exists, which is the outcome the user asked for.
+    if (codes.includes(144) || codes.includes(34) || codes.includes(50)) return { ok: true, gone: true };
     const message = errors[0]?.message || `HTTP ${res.status}`;
     // Auth/CSRF failures or an unknown query ID affect every item, not just this one.
     if ([401, 403, 404].includes(res.status) || codes.includes(32) || codes.includes(353) || /query|validation/i.test(message)) {
@@ -1611,7 +2007,15 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || me || '',
       url: snap?.url || `/${me || ''}/status/${id}`
     };
-    if (type === 'likes') X.backup.unliked.push({ ...base, action: 'unliked', actionAt });
+    if (type === 'unfollow') {
+      X.backup.unfollows.push({
+        username: snap?.username || id,
+        displayName: snap?.displayName || snap?.text || id,
+        profileUrl: `https://x.com/${snap?.username || id}`,
+        action: 'unfollowed',
+        actionAt
+      });
+    } else if (type === 'likes') X.backup.unliked.push({ ...base, action: 'unliked', actionAt });
     else if (type === 'bookmarks') X.backup.unbookmarked.push({ ...base, action: 'unbookmarked', actionAt });
     else if (type === 'reposts') X.backup.unreposted.push({ ...base, action: 'unreposted', actionAt });
     else if (type === 'media') {
@@ -1647,7 +2051,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     for (const item of pending) {
       if (!X.interval || X.paused || !apiQueueActive) break;
       X.processed.add(item.id);
-      const result = await apiAction(item.id);
+      const result = await apiAction(item.id, item);
       if (result.rateLimited) {
         X.processed.delete(item.id);
         X.rateLimitUntil = result.resetAt;
@@ -2317,7 +2721,7 @@ function openSettings(scrollToId = null) {
   settingsOpen = true;
   $('openSettingsBtn').classList.add('active');
   $('settingsNewDot').hidden = true;
-  const ver = chrome.runtime.getManifest?.().version || '1.7.2';
+  const ver = chrome.runtime.getManifest?.().version || '1.8.0';
   chrome.storage.local.set({ lastSeenSettingsVersion: ver }).catch(() => {});
   $('headerBrand').hidden = true;
   $('settingsBackBtn').hidden = false;
@@ -2332,6 +2736,12 @@ function openSettings(scrollToId = null) {
   $('listView').hidden = true;
   $('doneView').hidden = true;
   $('settingsView').hidden = false;
+  // Report steps start fresh each visit.
+  for (const [stepId, icon, label] of [['reportStepCopy', '#i-copy', 'Copy'], ['reportStepOpen', '#i-external', 'Open']]) {
+    $(stepId).classList.remove('done');
+    $(stepId).querySelector('.step-btn use')?.setAttribute('href', icon);
+    $(stepId).querySelector('.step-btn span').textContent = label;
+  }
   syncAccountChrome();
   if (scrollToId) {
     const target = $(scrollToId);
@@ -3102,11 +3512,14 @@ async function startScan() {
             : null;
     }
   }
+  await injectPostTagger();
   const res = await executeInTab(startPreviewScanner, [type, activeAccount, $('previewPerformance').checked, scope]);
   if (!res?.ok) {
+    diag('scan_refused', { type, scope });
     showError(res?.error || 'Could not start scan.');
     return;
   }
+  diag('scan_start', { type, scope });
 
   activeScanType = type;
   pollMisses = 0;
@@ -3166,6 +3579,11 @@ async function pollLoop() {
       pollTimer = null;
       await chrome.storage.local.remove(['activeAction', 'activeTabId', 'startTime']);
 
+      diag('cleanup_end', {
+        type: state.type, mode: state.mode, via: state.via, token: state.apiBearerSource,
+        ok: count, failed: (state.failedItems || []).length, sec: Math.round((state.activeMs || 0) / 1000),
+        issue: state.issue, saveError: state.historySaveError
+      });
       const failedIds = new Set((state.failedItems || []).map(f => f.id));
       const cache = tabCache[state.type];
       if (cache && state.mode === 'selected') {
@@ -3307,6 +3725,7 @@ async function pollLoop() {
     clearInterval(pollTimer);
     pollTimer = null;
     setAccountIssue('');
+    diag('scan_end', { type: state.type, result: 'stopped', layout: state.layout, items: cache.items.length, sec: elapsedSec, issue: state.issue });
     if (state.layout === 'new' && state.issue) showError(state.issue);
     if (state.type === currentType) {
       renderCachedStatusBar(cache);
@@ -3322,7 +3741,8 @@ async function pollLoop() {
     pollTimer = null;
     setAccountIssue('');
     await chrome.storage.local.remove(['activePreviewSession']);
-    if (state.layout === 'new' && finishedType === 'replies') showError(NEW_LAYOUT_REPLIES_NOTE);
+    diag('scan_end', { type: finishedType, result: 'done', layout: state.layout, items: cache.items.length, sec: elapsedSec, postDataMissing: state.nlTagsMissing || undefined });
+    if (state.layout === 'new' && state.nlTagsMissing && (finishedType === 'replies' || finishedType === 'tweets')) showError(NEW_LAYOUT_REPLIES_NOTE);
     if (finishedType === currentType) {
       showDoneBanner(finishedType, cache, true);
       setView('review');
@@ -3361,6 +3781,7 @@ async function handleStatusAction() {
     return;
   }
   if (viewMode === 'paused' || viewMode === 'stopped') {
+    await injectPostTagger();
     const res = await executeInTab(controlPreviewScanner, ['resume']);
     if (res) {
       activeScanType = currentType;
@@ -3588,11 +4009,14 @@ async function startConfirmedCleanup() {
     Array.from(whitelist)
   ]);
 
+  const jobMode = sheetMode === 'bulkAll' ? 'all' : 'selected';
   if (!res?.ok) {
     await chrome.storage.local.remove(['activeAction', 'activeTabId', 'startTime']);
+    diag('cleanup_refused', { type, mode: jobMode, items: targetItems.length });
     showError(res?.error || 'Could not start cleanup.');
     return;
   }
+  diag('cleanup_start', { type, mode: jobMode, retry: sheetMode === 'retry' || undefined, items: targetItems.length, speed });
 
   cleanupRunning = true;
   cleanupPaused = false;
@@ -3664,6 +4088,7 @@ async function syncAccountStatus(fromRetry = false) {
 }
 
 async function initialize() {
+  diag('panel_open', { version: chrome.runtime.getManifest?.().version });
   await loadWhitelist();
   await restoreSession();
 
@@ -3679,7 +4104,7 @@ async function initialize() {
   const defSpeedRadio = document.querySelector(`input[name="defaultSpeed"][value="${defaultCleanupSpeed}"]`);
   if (defSpeedRadio) defSpeedRadio.checked = true;
 
-  const currentVer = chrome.runtime.getManifest?.().version || '1.7.2';
+  const currentVer = chrome.runtime.getManifest?.().version || '1.8.0';
   const hasNewSettings = settings.lastSeenSettingsVersion !== currentVer;
   const hasNewChangelog = settings.lastSeenChangelogVersion !== currentVer;
   $('settingsNewDot').hidden = !hasNewSettings;
@@ -3765,7 +4190,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('reviewBanner').hidden = true;
   });
   $('settingsChangelogLink').addEventListener('click', () => {
-    const ver = chrome.runtime.getManifest?.().version || '1.7.2';
+    const ver = chrome.runtime.getManifest?.().version || '1.8.0';
     chrome.storage.local.set({ lastSeenChangelogVersion: ver, lastSeenSettingsVersion: ver });
     $('changelogNewPill').hidden = true;
     $('settingsNewDot').hidden = true;
@@ -3837,6 +4262,24 @@ document.addEventListener('DOMContentLoaded', () => {
   $('startScan').addEventListener('click', startScan);
   $('startBulkAll').addEventListener('click', () => openConfirmSheet('bulkAll'));
 
+  // Report a problem: 1) copy diagnostics, 2) open the issue form, 3) paste.
+  const markReportStep = (stepId, done, label = null) => {
+    const step = $(stepId);
+    step.classList.toggle('done', done);
+    step.querySelector('.step-btn use')?.setAttribute('href', done ? '#i-check-circle' : (stepId === 'reportStepCopy' ? '#i-copy' : '#i-external'));
+    if (label) step.querySelector('.step-btn span').textContent = label;
+  };
+  $('copyDiagnosticsBtn').addEventListener('click', async () => {
+    try {
+      const report = await buildDiagnosticsReport();
+      await navigator.clipboard.writeText(report);
+      markReportStep('reportStepCopy', true, 'Copied');
+    } catch (_) {
+      markReportStep('reportStepCopy', false, 'Try again');
+    }
+  });
+  $('openIssueBtn').addEventListener('click', () => markReportStep('reportStepOpen', true));
+
   // Clear local data (job history + whitelist + cached scans)
   $('openClearDataBtn').addEventListener('click', () => $('clearDataDialog').showModal());
   $('clearDataCancel').addEventListener('click', () => $('clearDataDialog').close('cancel'));
@@ -3848,6 +4291,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const jobKeys = hist.map(j => `job_${j.id}`);
     if (jobKeys.length) await chrome.storage.local.remove(jobKeys);
     await chrome.storage.local.set({ jobHistory: [], unfollowWhitelist: [] });
+    await chrome.storage.local.remove([DIAG_KEY]);
     whitelist.clear();
     renderWhitelistTags();
     for (const t of TYPES) {
