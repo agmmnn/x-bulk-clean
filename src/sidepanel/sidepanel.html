@@ -807,6 +807,7 @@
       line-height: 1.35;
     }
     .status-note.warn { color: var(--amber); font-weight: 600; }
+    .scan-hint.scan-busy { margin-bottom: 8px; color: var(--amber); font-weight: 600; }
     .status-note[hidden] { display: none; }
 
     /* Progress bar: real determinate OR animated shimmer indeterminate */
@@ -2656,7 +2657,7 @@
             <ol class="report-steps">
               <li id="reportStepCopy" class="report-step">
                 <span class="step-num" aria-hidden="true">1</span>
-                <div><strong>Copy diagnostics</strong><small>A short technical report. No posts, messages, or full usernames.</small></div>
+                <div><strong>Copy diagnostics</strong><small>A short technical report. No posts, messages, or usernames.</small></div>
                 <button id="copyDiagnosticsBtn" class="btn-secondary step-btn" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
               </li>
               <li id="reportStepOpen" class="report-step">
@@ -2672,13 +2673,14 @@
           </div>
         </div>
 
-        <div class="settings-about">X Bulk Clean v1.8.0 · Processed locally in your browser.</div>
+        <div class="settings-about">X Bulk Clean v1.8.1 · Processed locally in your browser.</div>
       </section>
     </main>
 
     <!-- STICKY BOTTOM BAR: IDLE SCAN CTA + QUIET DESTRUCTIVE LINK -->
     <footer id="idleBottomBar" class="bottom-bar" hidden>
       <p class="scan-hint" style="margin-bottom:8px">🔒 Read-only scan · runs locally in your browser</p>
+      <p id="scanBusyNote" class="scan-hint scan-busy" hidden></p>
       <button id="startScan" class="btn-primary" type="button" disabled>Scan tweets</button>
       <div class="quiet-bulk-wrap">
         <button id="startBulkAll" class="quiet-bulk-link" type="button" disabled>Delete without preview…</button>

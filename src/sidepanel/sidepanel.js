@@ -15,6 +15,9 @@ let cleanupPaused = false;
 let cleanupType = null;
 let pollTimer = null;
 let pollMisses = 0;
+let cleanupJob = null;      // { type, mode, items, succeeded: Set } for the running cleanup
+let lastScannerType = null; // which type's scanner is loaded in the X tab (only that one can resume)
+let jobMarkKey = null;      // what the X tab is currently marked with (see setJobMarker)
 let doneCollapseTimer = null;
 let renderedCount = RENDER_BATCH;
 
@@ -70,18 +73,36 @@ const selectedSpeed = () => document.querySelector('input[name="cleanupSpeed"]:c
 // === Local diagnostics ===
 // A short event log kept only in this browser. Nothing is sent anywhere: the
 // user copies it from Settings and pastes it into a GitHub issue. It never holds
-// post text or IDs, and handles are masked.
+// post text or IDs, and never any part of a handle.
 const DIAG_KEY = 'diagLog';
 const DIAG_MAX = 200;
 let diagWrite = Promise.resolve();
 let lastDiagDetect = '';
 let lastDiagError = '';
 
+// Handles become a short label (user#3fa2) from a random salt that never leaves this browser:
+// the same account always gets the same label, so a report still shows when the detected
+// account changes, but the label can't be turned back into the handle.
+const DIAG_SALT_KEY = 'diagSalt';
+let diagSalt = '';
+
+async function loadDiagSalt() {
+  try {
+    const stored = await chrome.storage.local.get(DIAG_SALT_KEY);
+    if (typeof stored[DIAG_SALT_KEY] === 'string' && stored[DIAG_SALT_KEY]) diagSalt = stored[DIAG_SALT_KEY];
+  } catch (_) {}
+}
+
 function maskHandle(handle) {
-  const h = String(handle || '');
+  const h = String(handle || '').replace(/^@/, '').toLowerCase();
   if (!h) return '';
-  if (h.length <= 3) return `${h[0]}**`;
-  return `${h.slice(0, 2)}${'*'.repeat(Math.min(6, h.length - 3))}${h.slice(-1)}`;
+  if (!diagSalt) {
+    diagSalt = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    chrome.storage.local.set({ [DIAG_SALT_KEY]: diagSalt }).catch?.(() => {});
+  }
+  let hash = 0x811c9dc5; // FNV-1a
+  for (const ch of `${diagSalt}:${h}`) hash = Math.imul(hash ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+  return `user#${(hash & 0xffff).toString(16).padStart(4, '0')}`;
 }
 
 function diag(event, data = {}) {
@@ -245,7 +266,8 @@ function scheduleSessionSave() {
           scanDurationSec: c.scanDurationSec ?? null,
           replyScope: c.replyScope,
           mediaScope: c.mediaScope || 'photo',
-          scanState: c.scanState
+          scanState: c.scanState,
+          stopReason: c.stopReason || null
         };
       }
       await chrome.storage.session.set({
@@ -257,7 +279,8 @@ function scheduleSessionSave() {
             jobId: lastDoneResult.jobId,
             type: lastDoneResult.type,
             succeeded: lastDoneResult.succeeded,
-            failedItems: (lastDoneResult.failedItems || []).slice(0, 500)
+            failedItems: (lastDoneResult.failedItems || []).slice(0, 500),
+            interrupted: lastDoneResult.interrupted || null
           } : null
         }
       });
@@ -284,7 +307,8 @@ async function restoreSession() {
             scanDurationSec: saved.tabCache[t].scanDurationSec ?? null,
             replyScope: saved.tabCache[t].replyScope || 'fast',
             mediaScope: saved.tabCache[t].mediaScope || 'photo',
-            scanState: saved.tabCache[t].scanState || 'idle'
+            scanState: saved.tabCache[t].scanState || 'idle',
+            stopReason: saved.tabCache[t].stopReason || null
           };
         }
       }
@@ -343,6 +367,11 @@ function renderWhitelistTags() {
 // === Tab & Account Detection ===
 
 async function findActiveXTab() {
+  // While a job runs, stay on its tab even if the user switches to another X tab.
+  if ((cleanupRunning || activeScanType) && activeTab?.id != null) {
+    const jobTab = await chrome.tabs.get(activeTab.id).catch(() => null);
+    if (jobTab?.url && X_URL.test(jobTab.url)) return jobTab;
+  }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab?.url && X_URL.test(tab.url)) return tab;
 
@@ -942,6 +971,46 @@ async function executeInTab(func, args = []) {
   }
 }
 
+// === Injected job marker (runs in X tab) ===
+// While a scan or cleanup runs, its X tab's title starts with "🧹 Scanning ·" (or Deleting,
+// Paused…) so it's easy to find in the tab strip, and closing or reloading the tab asks first.
+// X rewrites the title on navigation and notifications, so the prefix is put back when it does.
+function setJobMarker(label) {
+  const M = window.__xbcMarker || (window.__xbcMarker = {});
+  const prefix = /^(?:🧹|⏸) [^·]{1,20} · /;
+  const apply = () => {
+    const base = document.title.replace(prefix, '');
+    const want = M.label ? `${M.label === 'Paused' ? '⏸' : '🧹'} ${M.label} · ${base}` : base;
+    if (document.title !== want) document.title = want;
+  };
+  M.clear = () => {
+    M.label = '';
+    M.observer?.disconnect();
+    M.observer = null;
+    if (M.onLeave) window.removeEventListener('beforeunload', M.onLeave);
+    M.onLeave = null;
+    apply();
+  };
+  if (!label) {
+    M.clear();
+    return true;
+  }
+  M.label = label;
+  if (!M.onLeave) {
+    M.onLeave = event => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', M.onLeave);
+  }
+  if (!M.observer) {
+    M.observer = new MutationObserver(apply);
+    M.observer.observe(document.head || document.documentElement, { subtree: true, childList: true, characterData: true });
+  }
+  apply();
+  return true;
+}
+
 // === Injected Live Preview Scanner (runs in X tab — self-contained!) ===
 
 function startPreviewScanner(type, account, performanceMode, replyScope = 'fast') {
@@ -1244,6 +1313,7 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     P.issue = reason || null;
     P.style?.remove();
     P.style = null;
+    window.__xbcMarker?.clear?.();
   };
 
   const scanTick = () => {
@@ -1609,9 +1679,10 @@ function readPreviewState(sinceIndex = 0) {
   };
 }
 
-function controlPreviewScanner(command) {
+function controlPreviewScanner(command, expectedType = null) {
   const P = window.__xbcPreview;
   if (!P) return null;
+  if (expectedType && P.type !== expectedType) return null; // the tab holds another type's scan
   if (command === 'pause') P.paused = true;
   if (command === 'resume') window.__xbcPreviewResume?.();
   if (command === 'stop') window.__xbcPreviewStop?.();
@@ -1629,7 +1700,7 @@ function controlPreviewScanner(command) {
 
 // === Injected Unified Cleanup Worker (Safe/Fast speed, Whitelist skip, Failed items tracking) ===
 
-function readCleanupState() {
+function readCleanupState(succeededSince = 0) {
   const X = window.__xCleaner;
   if (!X) return null;
   const now = Date.now();
@@ -1652,7 +1723,11 @@ function readCleanupState() {
     historyPersisted: !!X.historyPersisted,
     historySaveError: X.historySaveError || null,
     via: X.via || 'dom',
-    apiBearerSource: X.apiBearerSource || null
+    apiBearerSource: X.apiBearerSource || null,
+    lastApiError: X.lastApiError || null,
+    // IDs done so far, from succeededSince on, so the panel still knows them if the tab closes.
+    succeededCount: X.succeededIds ? X.succeededIds.size : 0,
+    newSucceeded: X.succeededIds ? Array.from(X.succeededIds).slice(succeededSince) : []
   };
 }
 
@@ -2068,6 +2143,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       }
       if (result.systemic) {
         X.processed.delete(item.id);
+        X.lastApiError = result.error;
         await fallBackToDom(result.error);
         return;
       }
@@ -2093,9 +2169,45 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     unfollows: X.backup.unfollows.length
   });
 
+  // Progress is saved to History while the job runs, so closing or reloading the X tab
+  // mid-job still leaves a record (and backup) of everything done so far.
+  let saveChain = Promise.resolve();
+  let checkpointTimer = null;
+  const writeCheckpoint = async () => {
+    if (X.historySaved || !X.successCount) return;
+    const completedAt = Date.now(), jobCounts = counts();
+    const total = jobCounts.tweets + jobCounts.replies + jobCounts.media + jobCounts.unliked + jobCounts.unbookmarked + jobCounts.unreposted + jobCounts.unfollows;
+    const summary = {
+      id: X.jobId, action, account,
+      startedAt: X.startedAt, completedAt,
+      durationMs: completedAt - X.startedAt,
+      status: 'interrupted', statusText: "Didn't finish: the X tab was closed or reloaded",
+      total, counts: jobCounts,
+      ...(isSelected ? { selectedTotal: selected.size, skipped: Math.max(0, selected.size - X.succeededIds.size) } : {})
+    };
+    try {
+      const stored = await chrome.storage.local.get(['jobHistory']);
+      if (X.historySaved) return;
+      const history = Array.isArray(stored.jobHistory) ? stored.jobHistory : [];
+      await chrome.storage.local.set({
+        jobHistory: [summary, ...history.filter(job => job?.id !== X.jobId)],
+        [`job_${X.jobId}`]: { ...summary, backup: X.backup }
+      });
+    } catch (_) {}
+  };
+  const scheduleCheckpoint = () => {
+    if (checkpointTimer || X.historySaved) return;
+    checkpointTimer = setTimeout(() => {
+      checkpointTimer = null;
+      saveChain = saveChain.then(writeCheckpoint);
+    }, 1500);
+  };
+
   const persist = async reason => {
     if (X.historySaved) return;
     X.historySaved = true;
+    clearTimeout(checkpointTimer);
+    await saveChain;
     if (isSelected) {
       X.failedItems = Array.from(selected.values()).filter(item => !X.succeededIds.has(item.id));
     }
@@ -2140,6 +2252,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   };
 
   const updateOverlay = () => {
+    scheduleCheckpoint();
     const shadow = X.overlayHost?.shadowRoot;
     if (!shadow) return;
     const pct = totalTarget ? Math.min(100, Math.round((X.successCount / totalTarget) * 100)) : 0;
@@ -2254,6 +2367,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     X.paused = false;
     X.issue = reason;
     X.performanceStyle?.remove();
+    window.__xbcMarker?.clear?.();
     updateOverlay();
     const historySave = persist(reason);
     const shadow = X.overlayHost?.shadowRoot;
@@ -2312,9 +2426,11 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     if (X.busy || X.paused || !X.interval) return;
     X.busy = true;
     try {
+      // API jobs read each result from X's response. An error banner on the page (X's new layout
+      // can keep "Something went wrong. Try reloading." on the Media grid) says nothing about them.
+      if (apiQueueActive) { await apiTick(); return; }
       const issue = detectIssue();
       if (issue) { await stop(issue); return; }
-      if (apiQueueActive) { await apiTick(); return; }
       const candidates = [];
       const scopeRoot = document.querySelector('[data-testid="primaryColumn"]') || document;
 
@@ -2684,7 +2800,16 @@ function syncIdleViewForType() {
   $('prescanKeyword').placeholder = isFollow ? 'Name, @handle, or bio…' : 'Keyword or @author…';
 
   const noun = typeNoun(type, 2);
-  $('startScan').textContent = `Scan ${type === 'unfollow' ? 'following' : noun}`;
+  const otherScan = activeScanType && activeScanType !== type ? scanName(activeScanType) : '';
+  $('startScan').textContent = otherScan
+    ? `Stop ${otherScan} scan & scan ${scanName(type)}`
+    : `Scan ${scanName(type)}`;
+  const busyNote = $('scanBusyNote');
+  busyNote.hidden = !(otherScan || cleanupRunning);
+  busyNote.textContent = cleanupRunning
+    ? 'A cleanup is running in the X tab. You can scan when it finishes.'
+    : otherScan ? `A ${otherScan} scan is running in the X tab. Only one scan runs at a time.` : '';
+  $('startScan').disabled = !activeAccount?.username || cleanupRunning;
 
   const bulkBtn = $('startBulkAll');
   bulkBtn.textContent =
@@ -2729,7 +2854,7 @@ function openSettings(scrollToId = null) {
   settingsOpen = true;
   $('openSettingsBtn').classList.add('active');
   $('settingsNewDot').hidden = true;
-  const ver = chrome.runtime.getManifest?.().version || '1.8.0';
+  const ver = chrome.runtime.getManifest?.().version || '1.8.1';
   chrome.storage.local.set({ lastSeenSettingsVersion: ver }).catch(() => {});
   $('headerBrand').hidden = true;
   $('settingsBackBtn').hidden = false;
@@ -2951,17 +3076,40 @@ function renderCachedStatusBar(cache) {
   const desc = scanProgressDescriptor(currentType, cache, null);
   if (cache.scanState === 'done') {
     showDoneBanner(currentType, cache, false);
-  } else {
-    const label = cache.scanState === 'paused' ? 'Scan paused' : 'Scan stopped by user';
-    updateStatusBarUI({
-      state: cache.scanState === 'paused' ? 'paused' : 'stopped',
-      progressMode: desc.hasDeterminate ? 'determinate' : 'shimmer',
-      percent: desc.pct,
-      eyebrow: label,
-      countText: desc.countText,
-      action: { text: 'Resume', variant: 'primary' },
-      subLink: 'New scan'
-    });
+    return;
+  }
+  const canResume = !cache.stopReason && lastScannerType === currentType;
+  const paused = cache.scanState === 'paused' && canResume;
+  const actionText = canResume ? 'Resume' : 'Scan again';
+  const otherScan = activeScanType && activeScanType !== currentType ? scanName(activeScanType) : '';
+  const note = otherScan
+    ? `A ${otherScan} scan is running. ${actionText} stops it.`
+    : cache.stopReason ? `${cache.stopReason} What it found is kept.` : '';
+  updateStatusBarUI({
+    state: paused ? 'paused' : 'stopped',
+    progressMode: desc.hasDeterminate ? 'determinate' : 'shimmer',
+    percent: desc.pct,
+    eyebrow: paused ? 'Scan paused' : (cache.stopReason || cache.scanState === 'paused') ? 'Scan stopped' : 'Scan stopped by user',
+    countText: desc.countText,
+    note,
+    noteWarn: !!note,
+    action: { text: actionText, variant: 'primary' },
+    subLink: 'New scan'
+  });
+}
+
+// Marks the job's X tab (title prefix + leave warning) and refreshes hints that depend on
+// whether a job is running. Cheap to call often: it only acts when something changed.
+async function syncJobMark() {
+  const label = cleanupRunning ? (cleanupPaused ? 'Paused' : actionVerb(cleanupType, 'ing'))
+    : activeScanType ? 'Scanning' : '';
+  const key = label ? `${activeTab?.id}:${label}` : '';
+  if (key === jobMarkKey) return;
+  jobMarkKey = key;
+  if (activeTab) await executeInTab(setJobMarker, [label]);
+  if (viewMode === 'idle') syncIdleViewForType();
+  else if ((viewMode === 'paused' || viewMode === 'stopped') && !(cleanupRunning && cleanupType === currentType)) {
+    renderCachedStatusBar(currentCache());
   }
 }
 
@@ -3475,6 +3623,9 @@ async function startScan() {
     showError('A cleanup job is currently running. Stop it before starting a scan.');
     return;
   }
+  if (activeScanType && activeScanType !== currentType) {
+    await stopActiveScan(`Stopped to scan ${scanName(currentType)} instead.`);
+  }
   const detected = await detectAccount(activeTab);
   renderAccount(detected, !!activeTab);
   if (!activeTab || !activeAccount) {
@@ -3530,6 +3681,10 @@ async function startScan() {
   diag('scan_start', { type, scope });
 
   activeScanType = type;
+  lastScannerType = type;
+  cache.stopReason = null;
+  // A paused scan of another type was replaced in the tab, so it can't resume any more.
+  for (const t of TYPES) if (t !== type && tabCache[t].scanState === 'paused') tabCache[t].scanState = 'stopped';
   pollMisses = 0;
   setAccountIssue('');
   await chrome.storage.local.set({
@@ -3551,30 +3706,61 @@ async function startScan() {
 }
 
 async function pollLoop() {
+  await pollJob();
+  await syncJobMark();
+}
+
+// Was the job lost from its X tab, or did the tab just not answer this time?
+async function jobStatusInTab(globalName) {
+  const liveTab = await chrome.tabs.get(activeTab.id).catch(() => null);
+  if (!liveTab) return 'closed';
+  if (!X_URL.test(liveTab.url || '')) return 'left';
+  if (liveTab.status === 'loading') return 'loading';
+  const present = await executeInTab(name => !!window[name], [globalName]);
+  return present === false ? 'gone' : 'no_answer';
+}
+
+const TAB_LOST_REASON = {
+  closed: 'The X tab was closed.',
+  left: 'The X tab left x.com.',
+  gone: 'The X tab was reloaded.'
+};
+
+async function pollJob() {
   if (!activeTab) return;
 
   if (cleanupRunning) {
-    const state = await executeInTab(readCleanupState);
+    const state = await executeInTab(readCleanupState, [cleanupJob?.succeeded.size || 0]);
     if (!state) {
-      const liveTab = await chrome.tabs.get(activeTab.id).catch(() => null);
-      if (liveTab && liveTab.status === 'loading') return;
-      pollMisses = liveTab ? pollMisses + 1 : 99;
+      const status = await jobStatusInTab('__xCleaner');
+      if (status === 'loading') return;
+      pollMisses++;
+      // A closed tab is certain at once; a reload is confirmed over a few polls.
+      if (status === 'closed' || status === 'left' || (status === 'gone' && pollMisses >= 3)) {
+        await endInterruptedCleanup(TAB_LOST_REASON[status]);
+        return;
+      }
       if (pollMisses >= 8 && cleanupType === currentType) {
         setAccountIssue('Disconnected');
         updateStatusBarUI({
           state: 'stopped',
           progressMode: 'shimmer',
           eyebrow: 'Connection lost',
-          countText: 'X tab disconnected',
-          note: liveTab ? 'X tab reloaded or navigated away.' : 'X tab was closed.',
+          countText: 'X tab is not responding',
+          note: 'Keep the X tab open. Progress updates when it answers again.',
           noteWarn: true,
-          action: { text: 'New scan', variant: 'secondary' }
+          subLink: 'Stop'
         });
       }
       return;
     }
     pollMisses = 0;
     setAccountIssue('');
+    if (cleanupJob) {
+      for (const id of state.newSucceeded || []) cleanupJob.succeeded.add(id);
+      cleanupJob.lastCount = state.successCount || 0;
+      cleanupJob.jobId = state.jobId;
+    }
     cleanupPaused = !!state.paused;
     const count = state.successCount || 0;
     const total = state.totalTarget || 0;
@@ -3588,7 +3774,7 @@ async function pollLoop() {
       await chrome.storage.local.remove(['activeAction', 'activeTabId', 'startTime']);
 
       diag('cleanup_end', {
-        type: state.type, mode: state.mode, via: state.via, token: state.apiBearerSource,
+        type: state.type, mode: state.mode, via: state.via, token: state.apiBearerSource, apiError: state.lastApiError,
         ok: count, failed: (state.failedItems || []).length, sec: Math.round((state.activeMs || 0) / 1000),
         issue: state.issue, saveError: state.historySaveError
       });
@@ -3605,6 +3791,7 @@ async function pollLoop() {
         failedItems: state.failedItems || []
       };
       cleanupType = null;
+      cleanupJob = null;
       renderDoneView();
       setView('done');
       await renderReviewBanner();
@@ -3647,9 +3834,13 @@ async function pollLoop() {
   const cache = tabCache[activeScanType];
   const state = await executeInTab(readPreviewState, [cache.items.length]);
   if (!state) {
-    const liveTab = await chrome.tabs.get(activeTab.id).catch(() => null);
-    if (liveTab && liveTab.status === 'loading') return;
-    pollMisses = liveTab ? pollMisses + 1 : 99;
+    const status = await jobStatusInTab('__xbcPreview');
+    if (status === 'loading') return;
+    pollMisses++;
+    if (status === 'closed' || status === 'left' || (status === 'gone' && pollMisses >= 3)) {
+      await endInterruptedScan(TAB_LOST_REASON[status]);
+      return;
+    }
     if (pollMisses >= 8 && activeScanType === currentType) {
       setAccountIssue('Disconnected');
       const desc = scanProgressDescriptor(activeScanType, cache, null);
@@ -3659,9 +3850,9 @@ async function pollLoop() {
         percent: desc.pct,
         eyebrow: 'Connection lost',
         countText: desc.countText,
-        note: liveTab ? 'X tab reloaded or navigated away.' : 'X tab was closed.',
+        note: 'X tab is not responding. Keep it open.',
         noteWarn: true,
-        action: { text: 'New scan', variant: 'secondary' }
+        action: { text: 'Stop', variant: 'secondary' }
       });
     }
     return;
@@ -3734,7 +3925,7 @@ async function pollLoop() {
     pollTimer = null;
     setAccountIssue('');
     diag('scan_end', { type: state.type, result: 'stopped', layout: state.layout, items: cache.items.length, sec: elapsedSec, issue: state.issue });
-    if (state.layout === 'new' && state.issue) showError(state.issue);
+    if (state.layout === 'new' && state.issue && !/stopped by user/i.test(state.issue)) showError(state.issue);
     if (state.type === currentType) {
       renderCachedStatusBar(cache);
       setView('stopped');
@@ -3766,38 +3957,119 @@ function startPolling() {
 }
 
 async function resetCurrentScan() {
+  // Clearing this type's list must not touch a scan or cleanup running for another type.
+  const busyElsewhere = cleanupRunning || (activeScanType && activeScanType !== currentType);
+  if (!busyElsewhere) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+    activeScanType = null;
+    setAccountIssue('');
+    await executeInTab(controlPreviewScanner, ['reset', currentType]);
+    await chrome.storage.local.remove(['activePreviewSession']);
+  }
+  const cache = currentCache();
+  cache.scanState = 'idle';
+  cache.stopReason = null;
+  setView('idle');
+  scheduleSessionSave();
+  await syncJobMark();
+}
+
+function scanName(type) {
+  return type === 'unfollow' ? 'following' : typeNoun(type, 2);
+}
+
+// One scan at a time: the X tab can only be on one page. Stops the running scan, keeps what
+// it found, and notes why it stopped.
+async function stopActiveScan(reason) {
+  const type = activeScanType;
+  if (!type) return;
+  await executeInTab(controlPreviewScanner, ['stop', type]);
+  await pollJob(); // collects the last items and marks the scan stopped
+  if (activeScanType === type) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+    activeScanType = null;
+    tabCache[type].scanState = 'stopped';
+  }
+  tabCache[type].stopReason = reason;
+  jobMarkKey = null; // the next job marks the tab again
+  scheduleSessionSave();
+}
+
+async function endInterruptedScan(reason) {
+  const type = activeScanType;
+  const cache = tabCache[type];
   clearInterval(pollTimer);
   pollTimer = null;
   activeScanType = null;
+  lastScannerType = null;
   setAccountIssue('');
-  await executeInTab(controlPreviewScanner, ['reset']);
+  cache.scanState = 'stopped';
+  cache.stopReason = reason;
   await chrome.storage.local.remove(['activePreviewSession']);
-  currentCache().scanState = 'idle';
-  setView('idle');
+  diag('scan_end', { type, result: 'interrupted', items: cache.items.length, issue: reason });
+  if (type === currentType) {
+    renderCachedStatusBar(cache);
+    setView('stopped');
+  }
+  scheduleSessionSave();
+}
+
+// The cleanup's tab is gone, so the worker can't report back. Finish the job in the panel from
+// what it already saw. The worker saves progress to History as it goes.
+async function endInterruptedCleanup(reason) {
+  const job = cleanupJob || { type: cleanupType, mode: 'all', items: [], succeeded: new Set() };
+  cleanupRunning = false;
+  cleanupPaused = false;
+  clearInterval(pollTimer);
+  pollTimer = null;
+  setAccountIssue('');
+  await chrome.storage.local.remove(['activeAction', 'activeTabId', 'startTime']);
+  const failedItems = job.mode === 'selected' ? job.items.filter(item => !job.succeeded.has(item.id)) : [];
+  const succeeded = Math.max(job.succeeded.size, job.lastCount || 0);
+  diag('cleanup_end', { type: job.type, mode: job.mode, ok: succeeded, failed: failedItems.length, issue: reason });
+  const cache = tabCache[job.type];
+  if (cache && job.succeeded.size) {
+    cache.items = cache.items.filter(item => !job.succeeded.has(item.id));
+    updateTabBadges();
+  }
+  lastDoneResult = { jobId: job.jobId, type: job.type, succeeded, failedItems, interrupted: reason };
+  cleanupType = null;
+  cleanupJob = null;
+  renderDoneView();
+  setView('done');
   scheduleSessionSave();
 }
 
 async function handleStatusAction() {
-  if (cleanupRunning) {
+  if (cleanupRunning && cleanupType === currentType) {
     await executeInTab(controlCleanupWorker, [cleanupPaused ? 'resume' : 'pause']);
     await pollLoop();
     return;
   }
   if (viewMode === 'scanning') {
-    await executeInTab(controlPreviewScanner, ['stop']);
+    await executeInTab(controlPreviewScanner, ['stop', activeScanType]);
     await pollLoop();
     return;
   }
   if (viewMode === 'paused' || viewMode === 'stopped') {
-    await injectPostTagger();
-    const res = await executeInTab(controlPreviewScanner, ['resume']);
-    if (res) {
-      activeScanType = currentType;
-      setView('scanning');
-      startPolling();
-    } else {
-      await startScan();
+    if (cleanupRunning) {
+      showError('A cleanup job is currently running. Stop it before starting a scan.');
+      return;
     }
+    // Only the scanner still loaded in the X tab can pick up where it left off.
+    if (!currentCache().stopReason && lastScannerType === currentType && !activeScanType) {
+      await injectPostTagger();
+      const res = await executeInTab(controlPreviewScanner, ['resume', currentType]);
+      if (res) {
+        activeScanType = currentType;
+        setView('scanning');
+        startPolling();
+        return;
+      }
+    }
+    await startScan();
     return;
   }
   // 'review' / 'done' -> New scan
@@ -3805,7 +4077,7 @@ async function handleStatusAction() {
 }
 
 async function handleStatusSubLink() {
-  if (cleanupRunning) {
+  if (cleanupRunning && cleanupType === currentType) {
     await executeInTab(controlCleanupWorker, ['stop']);
     await pollLoop();
     return;
@@ -3817,16 +4089,23 @@ async function handleStatusSubLink() {
 
 function renderDoneView() {
   if (!lastDoneResult) return;
-  const { type, succeeded, failedItems } = lastDoneResult;
+  const { type, succeeded, failedItems, interrupted } = lastDoneResult;
   const failed = (failedItems || []).length;
   const verb = actionVerb(type, 'past');
-  $('doneTitle').textContent = failed ? 'Cleanup finished with some skipped' : 'Cleanup complete';
-  $('doneSummary').textContent = failed
-    ? `${succeeded.toLocaleString()} ${verb}, ${failed.toLocaleString()} failed`
-    : `${succeeded.toLocaleString()} ${typeNoun(type, succeeded)} ${verb}`;
-  $('doneIcon').classList.toggle('has-failures', failed > 0);
+  if (interrupted) {
+    $('doneTitle').textContent = 'Cleanup stopped early';
+    $('doneSummary').textContent = `${succeeded.toLocaleString()} ${typeNoun(type, succeeded)} ${verb}`
+      + `${failed ? `, ${failed.toLocaleString()} not done` : ''}. ${interrupted}`
+      + `${succeeded ? ' What was done is saved in History.' : ''}`;
+  } else {
+    $('doneTitle').textContent = failed ? 'Cleanup finished with some skipped' : 'Cleanup complete';
+    $('doneSummary').textContent = failed
+      ? `${succeeded.toLocaleString()} ${verb}, ${failed.toLocaleString()} failed`
+      : `${succeeded.toLocaleString()} ${typeNoun(type, succeeded)} ${verb}`;
+  }
+  $('doneIcon').classList.toggle('has-failures', failed > 0 || !!interrupted);
   $('doneRetryFailed').hidden = failed === 0;
-  if (failed > 0) $('doneRetryText').textContent = `Retry ${failed.toLocaleString()} failed`;
+  if (failed > 0) $('doneRetryText').textContent = `Retry ${failed.toLocaleString()} ${interrupted ? 'not done' : 'failed'}`;
 }
 
 // === CSV Export Helpers ===
@@ -3985,10 +4264,7 @@ async function startConfirmedCleanup() {
     return;
   }
 
-  if (activeScanType) {
-    await executeInTab(controlPreviewScanner, ['stop']);
-    activeScanType = null;
-  }
+  if (activeScanType) await stopActiveScan('Stopped so the cleanup could run.');
   await chrome.storage.local.remove(['activePreviewSession']);
   const activeScope = type === 'media'
     ? (sheetMode === 'bulkAll' ? selectedMediaScope() : (currentCache('media')?.mediaScope || selectedMediaScope()))
@@ -4029,6 +4305,7 @@ async function startConfirmedCleanup() {
   cleanupRunning = true;
   cleanupPaused = false;
   cleanupType = type;
+  cleanupJob = { type, mode: jobMode, items: jobMode === 'selected' ? targetItems : [], succeeded: new Set() };
   pollMisses = 0;
   setView('deleting');
   startPolling();
@@ -4096,11 +4373,17 @@ async function syncAccountStatus(fromRetry = false) {
 }
 
 async function initialize() {
+  await loadDiagSalt();
   diag('panel_open', { version: chrome.runtime.getManifest?.().version });
   await loadWhitelist();
   await restoreSession();
 
-  activeTab = await findActiveXTab();
+  // A job keeps running in its own X tab while the panel is closed. Reopen on that tab, not
+  // whichever X tab happens to be in front.
+  const jobRefs = await chrome.storage.local.get(['activeTabId', 'activePreviewSession']);
+  const jobTabId = jobRefs.activeTabId ?? jobRefs.activePreviewSession?.tabId;
+  const jobTab = jobTabId != null ? await chrome.tabs.get(jobTabId).catch(() => null) : null;
+  activeTab = jobTab?.url && X_URL.test(jobTab.url) ? jobTab : await findActiveXTab();
   const detected = activeTab ? await detectAccount(activeTab) : null;
   renderAccount(detected, !!activeTab);
 
@@ -4112,7 +4395,7 @@ async function initialize() {
   const defSpeedRadio = document.querySelector(`input[name="defaultSpeed"][value="${defaultCleanupSpeed}"]`);
   if (defSpeedRadio) defSpeedRadio.checked = true;
 
-  const currentVer = chrome.runtime.getManifest?.().version || '1.8.0';
+  const currentVer = chrome.runtime.getManifest?.().version || '1.8.1';
   const hasNewSettings = settings.lastSeenSettingsVersion !== currentVer;
   const hasNewChangelog = settings.lastSeenChangelogVersion !== currentVer;
   $('settingsNewDot').hidden = !hasNewSettings;
@@ -4124,6 +4407,12 @@ async function initialize() {
     if (cleanup?.running || (!cleanup?.historyPersisted && cleanup?.issue)) {
       cleanupRunning = true;
       cleanupType = cleanup.type || currentType;
+      cleanupJob = {
+        type: cleanupType,
+        mode: cleanup.mode || 'all',
+        items: cleanup.mode === 'selected' ? currentCache(cleanupType).items.filter(i => i.selected) : [],
+        succeeded: new Set()
+      };
       selectCategoryTab(cleanupType);
       setView('deleting');
       startPolling();
@@ -4136,6 +4425,7 @@ async function initialize() {
     const state = await executeInTab(readPreviewState, [0]);
     if (state) {
       const c = tabCache[state.type] || tabCache.tweets;
+      lastScannerType = state.type;
       c.items = state.newItems || [];
       c.estimatedTotal = state.estimatedTotal ?? c.estimatedTotal;
       c.scannedAt = Date.now();
@@ -4198,7 +4488,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('reviewBanner').hidden = true;
   });
   $('settingsChangelogLink').addEventListener('click', () => {
-    const ver = chrome.runtime.getManifest?.().version || '1.8.0';
+    const ver = chrome.runtime.getManifest?.().version || '1.8.1';
     chrome.storage.local.set({ lastSeenChangelogVersion: ver, lastSeenSettingsVersion: ver });
     $('changelogNewPill').hidden = true;
     $('settingsNewDot').hidden = true;
@@ -4299,7 +4589,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const jobKeys = hist.map(j => `job_${j.id}`);
     if (jobKeys.length) await chrome.storage.local.remove(jobKeys);
     await chrome.storage.local.set({ jobHistory: [], unfollowWhitelist: [] });
-    await chrome.storage.local.remove([DIAG_KEY]);
+    await chrome.storage.local.remove([DIAG_KEY, DIAG_SALT_KEY]);
+    diagSalt = '';
     whitelist.clear();
     renderWhitelistTags();
     for (const t of TYPES) {
@@ -4463,5 +4754,5 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!document.hidden) syncAccountStatus(false);
   });
 
-  initialize();
+  initialize().finally(() => syncJobMark());
 });

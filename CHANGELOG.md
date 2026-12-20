@@ -1,5 +1,21 @@
 # Changelog 📋
 
+## [1.8.1] - 2026-12-20 ✨
+
+### Added 🚀
+
+- 🏷️ The X tab a scan or cleanup is running in now shows it in its title (🧹 Scanning…, 🧹 Deleting…), and asks before you close or reload it.
+- 🔒 The panel stays with that tab while the job runs, even if you switch to another X tab.
+
+### Fixed 🐛
+
+- 🚪 Closing or reloading the X tab mid-cleanup no longer loses the job: what was already done is saved in History, and the panel shows what's left to retry. A scan cut short keeps what it found.
+- 🔀 Starting a scan on another tab while one is running used to cut the first one short without saying so. Now only one scan runs at a time: the Scan button says it will stop the other one, and the stopped scan says why.
+
+- 🖼️ Fixed deleting selected Media (and other items) failing with "Something went wrong" in X's new layout. An error message X showed on the page stopped the job before anything was sent ([#4](https://github.com/agmmnn/x-bulk-clean/issues/4)).
+- 🩺 Diagnostics now include the last error X returned, so problems are easier to track down.
+- 🔒 Diagnostics no longer show any letters of your handle. It's replaced by a random label that only shows whether the detected account changed.
+
 ## [1.8.0] - 2026-12-19 ✨
 
 X is moving accounts to its redesigned web app. This release is about making X Bulk Clean work properly there.

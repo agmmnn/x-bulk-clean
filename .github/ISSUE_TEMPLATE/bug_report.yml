@@ -7,7 +7,7 @@ body:
       value: |
         Thanks for reporting! The diagnostics below make most problems quick to find.
         In X Bulk Clean open **Settings → Copy diagnostics**, then paste it here.
-        It holds no posts or messages, and your handle is masked.
+        It holds no posts, messages, or usernames.
   - type: textarea
     id: what
     attributes:

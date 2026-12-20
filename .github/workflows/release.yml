@@ -1,0 +1,87 @@
+name: Release & Chrome Web Store
+
+# Push a tag like v1.8.1 (matching src/manifest.json) to test, package, create the GitHub
+# release with the CHANGELOG notes, and upload + submit the zip to the Chrome Web Store.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_to_cws:
+        description: 'Submit the upload for Chrome Web Store review (off = upload as draft)'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Test, package, release & upload
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./src/manifest.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF_NAME#v}" != "$VERSION" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match manifest version $VERSION"
+            exit 1
+          fi
+          if ! grep -q "^## \[$VERSION\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+
+      - name: Run tests
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: node tests/run.mjs
+
+      - name: Package
+        run: |
+          ./package.sh
+          echo "ZIP_PATH=$PWD/x-bulk-clean-v${{ steps.version.outputs.version }}.zip" >> "$GITHUB_ENV"
+
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {if (f) exit} f' CHANGELOG.md | sed '1{/^$/d;}' > notes.md
+          gh release create "$GITHUB_REF_NAME" "$ZIP_PATH" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+
+      - name: Upload to Chrome Web Store
+        env:
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_to_cws && 'false' || 'true' }}
+        run: |
+          if [ -z "$CWS_EXTENSION_ID" ] || [ -z "$CWS_CLIENT_ID" ] || [ -z "$CWS_CLIENT_SECRET" ] || [ -z "$CWS_REFRESH_TOKEN" ]; then
+            echo "::warning::Chrome Web Store secrets are not set; skipping the store upload. The zip is attached to the run."
+            exit 0
+          fi
+          node scripts/cws-publish.mjs
+
+      - name: Keep the zip on the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: x-bulk-clean-v${{ steps.version.outputs.version }}
+          path: x-bulk-clean-v*.zip
+          retention-days: 30

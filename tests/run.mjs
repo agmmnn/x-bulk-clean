@@ -273,8 +273,12 @@ test('Diagnostics log is local, capped, masks handles, and is wired into the pan
   } } };
   const api = new Function('chrome', `${sidepanelJs.slice(start, end)}; return { diag, diagDetect, maskHandle, flush: () => diagWrite };`)(chrome);
 
-  assert.equal(api.maskHandle('bie_agi'), 'bi****i');
-  assert.equal(api.maskHandle('ab'), 'a**');
+  const masked = api.maskHandle('bie_agi');
+  assert.match(masked, /^user#[0-9a-f]{4}$/, 'Handles become a label with no letters of the handle');
+  assert.equal(api.maskHandle('@BIE_AGI'), masked, 'The same account always gets the same label');
+  assert.notEqual(api.maskHandle('someone_else'), masked, 'A different account gets a different label');
+  assert.match(store.diagSalt, /^[0-9a-f]{32}$/, 'The salt is random and kept locally');
+  assert.equal(api.maskHandle(''), '');
   for (let i = 0; i < 230; i++) api.diag('message', { text: `m${i}` });
   await api.flush();
   assert.equal(store.diagLog.length, 200, 'Log is capped at 200 entries');
@@ -286,7 +290,7 @@ test('Diagnostics log is local, capped, masks handles, and is wired into the pan
   await api.flush();
   const last = store.diagLog.at(-1);
   assert.equal(last.e, 'account');
-  assert.equal(last.user, 'bi****i');
+  assert.equal(last.user, masked);
   assert.ok(!JSON.stringify(store.diagLog).includes('bie_agi'), 'Full handles must never be stored');
   assert.equal(store.diagLog.length, Math.min(200, before + 1), 'Unchanged detection results are not logged twice');
 
@@ -299,7 +303,7 @@ test('Diagnostics log is local, capped, masks handles, and is wired into the pan
   for (const ev of ["diag('scan_start'", "diag('scan_end'", "diag('cleanup_start'", "diag('cleanup_end'", "diag('cleanup_refused'", 'diagDetect(info)']) {
     assert.ok(sidepanelJs.includes(ev), `Missing diagnostics hook: ${ev}`);
   }
-  assert.ok(sidepanelJs.includes('await chrome.storage.local.remove([DIAG_KEY])'), 'Clear local data must also clear diagnostics');
+  assert.ok(sidepanelJs.includes('await chrome.storage.local.remove([DIAG_KEY, DIAG_SALT_KEY]);'), 'Clear local data must also clear diagnostics');
 });
 
 test('New-layout post tagger classifies posts, replies, and reposts from X\'s own post data', () => {
@@ -510,7 +514,8 @@ const findChrome = () => [
 ].find(p => p && fs.existsSync(p));
 
 const topLevelFunction = name => {
-  const start = sidepanelJs.indexOf(`\nfunction ${name}(`);
+  let start = sidepanelJs.indexOf(`\nfunction ${name}(`);
+  if (start < 0) start = sidepanelJs.indexOf(`\nasync function ${name}(`);
   assert.ok(start >= 0, `Missing function ${name}`);
   const next = sidepanelJs.slice(start + 1).search(/\n(async )?function |\nconst |\nlet /);
   return sidepanelJs.slice(start + 1, next < 0 ? undefined : start + 1 + next);
@@ -525,7 +530,7 @@ async function scanFixture(chrome, port, name, type, scope = 'fast') {
   const url = `http://127.0.0.1:${port}${meta.path}?fixture=${name}&type=${type}&scope=${scope}`;
   try {
     const dom = await new Promise((resolve, reject) => execFile(chrome, [
-      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', ...(process.env.CI ? ['--no-sandbox'] : []),
       `--user-data-dir=${profile}`, '--virtual-time-budget=6000', '--dump-dom', url
     ], { timeout: 60000, maxBuffer: 16 * 1024 * 1024 }, (err, out) => (err ? reject(err) : resolve(out))));
     const raw = dom.match(/<pre id="xbc-out">([\s\S]*?)<\/pre>/)?.[1];
@@ -639,6 +644,170 @@ ${topLevelFunction('readPreviewState')}
   } finally {
     server.close();
   }
+});
+
+// Issue #4: in the new layout an X error banner ("Something went wrong. Try reloading.") can sit on
+// the Media page. Selected items are removed through X's API, so a banner on the page must not stop
+// the job before a single request is sent.
+// Runs the real cleanup worker on a fixture page in headless Chrome, with DeleteTweet stubbed.
+// `run` is page JS that starts the worker; whatever it puts in window.__xbcOut after
+// `waitMs` comes back parsed.
+async function runWorkerPage({ run, extraHtml = '', waitMs = 15000 }) {
+  const chrome = findChrome();
+  if (!chrome) return null;
+  const http = await import('node:http');
+  const { execFile } = await import('node:child_process');
+  const os = await import('node:os');
+  const deleted = [];
+  const harness = `window.__store = {}; window.__historyWrites = [];
+window.chrome = { storage: { local: {
+  get: async keys => Object.fromEntries([].concat(keys).map(k => [k, window.__store[k]])),
+  set: async obj => { Object.assign(window.__store, obj); if (obj.jobHistory) window.__historyWrites.push(obj.jobHistory[0]); }
+} }, runtime: {} };
+${topLevelFunction('readCleanupState')}
+${topLevelFunction('runCleanupWorker')}
+(() => {
+${run}
+  setTimeout(() => {
+    const out = document.createElement('pre');
+    out.id = 'xbc-out';
+    out.textContent = JSON.stringify(window.__xbcOut);
+    document.body.appendChild(out);
+  }, ${waitMs});
+})();`;
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    if (req.method === 'POST' && url.pathname.endsWith('/DeleteTweet')) {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        deleted.push(JSON.parse(body).variables.tweet_id);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { delete_tweet: { tweet_results: {} } } }));
+      });
+      return;
+    }
+    if (url.pathname.startsWith('/x-web/x-web/entry-client')) { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(''); return; }
+    if (url.pathname === '/__harness.js') { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(harness); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html lang="en"><head><script src="/x-web/x-web/entry-client-fixture.js"></script></head><body>${read('tests/fixtures/new-layout/media.html')}${extraHtml}<script src="/__harness.js"></script></body></html>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'xbc-worker-'));
+  try {
+    const dom = await new Promise((resolve, reject) => execFile(chrome, [
+      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', ...(process.env.CI ? ['--no-sandbox'] : []),
+      `--user-data-dir=${profile}`, `--virtual-time-budget=${waitMs + 5000}`, '--dump-dom',
+      `http://127.0.0.1:${server.address().port}/me_test/media`
+    ], { timeout: 90000, maxBuffer: 16 * 1024 * 1024 }, (err, out) => (err ? reject(err) : resolve(out))));
+    const raw = dom.match(/<pre id="xbc-out">([\s\S]*?)<\/pre>/)?.[1];
+    assert.ok(raw, 'The harness produced no result');
+    return { deleted, out: JSON.parse(raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')) };
+  } finally {
+    server.close();
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+const WORKER_ITEMS = `[
+    { id: '2130822681620893944', type: 'photo', mediaKind: 'photo', author: 'me_test', url: '/me_test/status/2130822681620893944' },
+    { id: '2130424188087533570', type: 'video', mediaKind: 'video', author: 'me_test', url: '/me_test/status/2130424188087533570' }
+  ]`;
+
+test('Selected cleanup goes through the API even when an X error banner is on the page (issue #4)', async () => {
+  const result = await runWorkerPage({
+    extraHtml: '<div role="alert">Something went wrong. Try reloading.</div>',
+    run: `  const start = runCleanupWorker('selected', 'media', ${WORKER_ITEMS}, { username: 'me_test' }, false, 'photo', 'fast', []);
+  setTimeout(() => { window.__xbcOut = { start, state: readCleanupState() }; }, 14000);`
+  });
+  if (!result) return console.log('    (skipped: no Chrome found; set CHROME_PATH to run it)');
+  const { deleted, out: { start, state } } = result;
+  assert.equal(start?.ok, true, `Worker refused to start: ${start?.error}`);
+  assert.equal(state.via, 'api');
+  assert.deepEqual(deleted.sort(), ['2130424188087533570', '2130822681620893944'], `Both items must be sent to DeleteTweet (job stopped with: ${state.issue})`);
+  assert.equal(state.successCount, 2);
+  assert.deepEqual(state.failedItems, []);
+});
+
+test('A running cleanup saves its progress to History, so closing the X tab mid-job keeps a record', async () => {
+  const result = await runWorkerPage({
+    // Safe speed sends two per cycle, so the third lands after the first checkpoint.
+    run: `  const items = ${WORKER_ITEMS};
+  items.push({ id: '2130000000000000003', type: 'photo', mediaKind: 'photo', author: 'me_test', url: '/me_test/status/2130000000000000003' });
+  const start = runCleanupWorker('selected', 'media', items, { username: 'me_test' }, false, 'photo', 'safe', []);
+  setTimeout(() => {
+    window.__xbcOut = { start, writes: window.__historyWrites, all: readCleanupState(0).newSucceeded, since1: readCleanupState(1).newSucceeded };
+  }, 14000);`
+  });
+  if (!result) return console.log('    (skipped: no Chrome found; set CHROME_PATH to run it)');
+  const { out: { start, writes, all, since1 } } = result;
+  assert.equal(start?.ok, true, `Worker refused to start: ${start?.error}`);
+  const firstCheckpoint = writes.find(w => w.status === 'interrupted');
+  assert.ok(firstCheckpoint, `No progress was saved before the job ended (writes: ${writes.map(w => w.status).join(', ')})`);
+  assert.ok(firstCheckpoint.counts.media >= 1 && firstCheckpoint.counts.media < 3, 'The checkpoint holds what was done so far');
+  assert.match(firstCheckpoint.statusText, /closed or reloaded/);
+  assert.equal(writes.at(-1).status, 'completed', 'The final save replaces the checkpoint');
+  assert.equal(new Set(writes.map(w => w.id)).size, 1, 'Checkpoints and the final save are one History entry');
+  assert.equal(all.length, 3, 'The panel can read every deleted ID');
+  assert.equal(since1.length, 2, 'and only the new ones since its last read');
+});
+
+test('Job tab marker prefixes the title, survives X rewriting it, warns before leaving, and clears', () => {
+  const listeners = {};
+  let observerCb = null;
+  const doc = { title: 'Home / X', head: {}, documentElement: {} };
+  const win = {
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+    removeEventListener: (type, fn) => { if (listeners[type] === fn) delete listeners[type]; }
+  };
+  class FakeObserver { constructor(cb) { observerCb = cb; } observe() {} disconnect() { observerCb = null; } }
+  const setJobMarker = new Function('window', 'document', 'MutationObserver', `${topLevelFunction('setJobMarker')}; return setJobMarker;`)(win, doc, FakeObserver);
+
+  setJobMarker('Scanning');
+  assert.equal(doc.title, '🧹 Scanning · Home / X');
+  assert.ok(listeners.beforeunload, 'Closing the tab asks first while a job runs');
+  const ev = { preventDefault() { this.prevented = true; } };
+  listeners.beforeunload(ev);
+  assert.ok(ev.prevented);
+
+  doc.title = '(2) Notifications / X'; // X changes the title on its own
+  observerCb();
+  assert.equal(doc.title, '🧹 Scanning · (2) Notifications / X');
+
+  setJobMarker('Paused');
+  assert.equal(doc.title, '⏸ Paused · (2) Notifications / X', 'Changing the label does not stack prefixes');
+
+  win.__xbcMarker.clear(); // what the scanner and worker call when they finish
+  assert.equal(doc.title, '(2) Notifications / X');
+  assert.ok(!listeners.beforeunload, 'No leave warning once the job is over');
+  assert.equal(observerCb, null);
+});
+
+test('One scan at a time: switching types stops the running scan, and only its own scanner resumes', () => {
+  const P = { type: 'tweets', items: [], paused: false, interval: 1 };
+  const win = { __xbcPreview: P, __xbcPreviewResume: () => { P.resumed = true; } };
+  const control = new Function('window', `${topLevelFunction('controlPreviewScanner')}; return controlPreviewScanner;`)(win);
+  assert.equal(control('resume', 'replies'), null, 'A replies resume must not resume the tweets scanner');
+  assert.ok(!P.resumed);
+  assert.ok(control('resume', 'tweets'));
+  assert.ok(P.resumed);
+  assert.equal(control('reset', 'replies'), null);
+  assert.ok(win.__xbcPreview, 'Clearing the replies list must not reset the tweets scanner');
+
+  const startScan = topLevelFunction('startScan');
+  assert.ok(startScan.indexOf('stopActiveScan(') > 0 && startScan.indexOf('stopActiveScan(') < startScan.indexOf('startPreviewScanner'), 'startScan stops the other scan before starting');
+  assert.ok(topLevelFunction('startConfirmedCleanup').includes('stopActiveScan('), 'A cleanup also stops a running scan the same way');
+  assert.ok(topLevelFunction('resetCurrentScan').includes('busyElsewhere'), 'New scan on one tab leaves another tab\'s job alone');
+  assert.ok(sidepanelHtml.includes('id="scanBusyNote"'), 'The idle view says when another scan is running');
+  const syncIdle = topLevelFunction('syncIdleViewForType');
+  assert.ok(syncIdle.includes('Stop ${otherScan} scan & scan'), 'The Scan button says it will stop the other scan');
+  const find = topLevelFunction('findActiveXTab');
+  assert.ok(find.indexOf('cleanupRunning || activeScanType') < find.indexOf("active: true"), 'While a job runs the panel stays on its tab');
+  for (const fn of ['runCleanupWorker', 'startPreviewScanner']) {
+    assert.ok(topLevelFunction(fn).includes('window.__xbcMarker?.clear?.()'), `${fn} clears the tab marker when it ends`);
+  }
+  const poll = topLevelFunction('pollJob');
+  assert.ok(poll.includes('endInterruptedCleanup(') && poll.includes('endInterruptedScan('), 'A closed tab ends the job in the panel');
 });
 
 await runTests();

@@ -144,6 +144,7 @@ X Bulk Clean Contributors
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 1.8.1 | 2026-12-20 | Fix selected Media deletion failing with "Something went wrong" in X's new layout (#4); diagnostics include X's last error. | Pending |
 | 1.8.0 | 2026-12-19 | Focus on X's new layout: correct account detection, Tweets/Replies/Reposts told apart using X's own post data, every tab (Reposts, Media, Likes, Bookmarks, Following) scannable there, direct unfollowing, and a step-by-step Report a problem section with local diagnostics. | Pending |
 | 1.7.2 | 2026-12-08 | Fixed "X's web API is unavailable" when deleting selected items in X's new layout (#3). | Pending |
 | 1.7.1 | 2026-12-07 | Selected items are now removed directly instead of by clicking through menus, added scanning and deletion of Tweets & Replies in X's new web layout, and clear messages for features not yet supported there. | Pending |

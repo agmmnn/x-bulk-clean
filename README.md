@@ -74,6 +74,14 @@ To bundle the extension into a clean ZIP archive ready for the Chrome Web Store:
 2. Run `./package.sh` in the project root.
 3. This creates a release-ready `x-bulk-clean-v<version>.zip` excluding git metadata, tests, documentation, and editor files.
 
+Releases are automated. Bump `version` in `src/manifest.json`, add a matching `## [x.y.z]` section to `CHANGELOG.md`, commit, then push a tag:
+
+```bash
+git tag v1.8.1 && git push origin v1.8.1
+```
+
+The [release workflow](.github/workflows/release.yml) runs the tests, packages the zip, creates the GitHub release with the changelog notes, and uploads the zip to the Chrome Web Store and submits it for review. It needs the `CWS_EXTENSION_ID`, `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, and `CWS_REFRESH_TOKEN` repository secrets; without them it skips the store upload.
+
 ## Important safety notes
 
 Bulk actions are destructive and may be difficult or impossible to reverse. Export a CSV backup first, test with a small account or a small set of items, and keep the X tab visible while an action is running. X can change its interface or impose rate limits at any time, which may interrupt an action.
