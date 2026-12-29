@@ -181,7 +181,7 @@ test('Critical Issue #2 & v1.6.x guards are present in sidepanel.js', () => {
   assert.ok(sidepanelJs.includes('waitingInitialLoad') && sidepanelJs.includes('waitingSpinner'), 'Missing premature 0-result scan guard');
   assert.ok(sidepanelJs.includes('pollMisses >= 8'), 'Missing resilient pollMisses threshold');
   assert.ok(sidepanelJs.includes("type === 'reposts' ? '/reposts'"), 'Missing dedicated /reposts route');
-  assert.ok(sidepanelJs.includes('/(i\\/history\\/likes|[^/]+\\/likes)$/i'), 'Missing /i/history/likes recognition');
+  assert.ok(sidepanelJs.includes('/\\/i\\/history\\/likes$/i'), 'Missing /i/history/likes recognition');
   assert.ok(sidepanelJs.includes("button[data-testid$=\"-unfollow\"]"), 'Missing Following -unfollow filter to exclude Who to follow');
   assert.ok(sidepanelJs.includes("scopeRoot = document.querySelector('[data-testid=\"primaryColumn\"]')"), 'Missing primaryColumn scoping');
   assert.ok(sidepanelJs.includes('fromStatus'), 'Missing /status/ authorHandle fallback');
@@ -223,7 +223,7 @@ test('New X layout is detected in account check, scanner, and cleanup worker', (
   assert.ok(sidepanelJs.includes('[data-engagement-action="${action}"] button[aria-pressed="true"]'), 'Likes/Bookmarks must use the pressed state, not localized labels');
   assert.ok(sidepanelJs.includes("const nlContent = article => article.querySelector(':scope > article') || article;"), 'Repost text must be read from the inner post');
   assert.ok(sidepanelJs.includes("!a.parentElement?.closest('article')"), 'New-layout scan must skip nested quoted-post articles');
-  assert.ok(sidepanelJs.includes("'[data-testid=\"primaryColumn\"], main article'"), 'waitForPrimaryColumn must also accept the new layout');
+  assert.ok(sidepanelJs.includes("'[data-testid=\"primaryColumn\"], main article,"), 'waitForPrimaryColumn must also accept the new layout');
 });
 
 test('New-layout account detection ignores "Who to follow" and works in any UI language', () => {
@@ -303,7 +303,7 @@ test('Diagnostics log is local, capped, masks handles, and is wired into the pan
   for (const ev of ["diag('scan_start'", "diag('scan_end'", "diag('cleanup_start'", "diag('cleanup_end'", "diag('cleanup_refused'", 'diagDetect(info)']) {
     assert.ok(sidepanelJs.includes(ev), `Missing diagnostics hook: ${ev}`);
   }
-  assert.ok(sidepanelJs.includes('await chrome.storage.local.remove([DIAG_KEY, DIAG_SALT_KEY]);'), 'Clear local data must also clear diagnostics');
+  assert.match(sidepanelJs, /await chrome\.storage\.local\.remove\(\[DIAG_KEY, DIAG_SALT_KEY(?:, [^\]]+)?\]\)/, 'Clear local data must also clear diagnostics');
 });
 
 test('New-layout post tagger classifies posts, replies, and reposts from X\'s own post data', () => {
@@ -370,7 +370,7 @@ test('New-layout post tagger classifies posts, replies, and reposts from X\'s ow
   assert.ok(sidepanelJs.includes("if (type === 'tweets' && (kind ? kind === 'reply' : nlIsReply(article))) continue;"), 'Tweets scan must skip replies');
   assert.ok(sidepanelJs.includes("if (type === 'replies' && replyScope === 'fast' && kind && kind !== 'reply') continue;"), 'Replies scan must skip the posts being replied to');
   assert.ok(sidepanelJs.includes("if (kind !== 'repost') continue;"), 'Reposts scan must keep only reposts');
-  assert.ok(sidepanelJs.includes("if (needsKind && !kind && !P.nlTagsMissing) continue;"), 'Untagged posts wait for the next tick instead of being guessed');
+  assert.ok(sidepanelJs.includes("if (needsKind && !kind && !P.nlTagsMissing) {"), 'Untagged posts wait for the next tick instead of being guessed');
   assert.ok(sidepanelJs.includes("world: 'MAIN'"), 'Tagger must run in the page world to read X\'s post data');
   assert.equal((sidepanelJs.match(/await injectPostTagger\(\);/g) || []).length, 2, 'Tagger must be injected on scan start and resume');
 });
@@ -439,6 +439,8 @@ test('API action classifies rate limits, gone posts, systemic and item errors', 
   assert.deepEqual(await run(jsonResponse(200, { errors: [{ code: 144, message: 'No status found' }] })), { ok: true, gone: true });
   assert.equal((await run(jsonResponse(403, { errors: [{ code: 353, message: 'CSRF' }] }))).systemic, true);
   assert.equal((await run(jsonResponse(404, null))).systemic, true);
+  assert.equal((await run(jsonResponse(200, null))).error, 'Unexpected response from X');
+  assert.equal((await run(jsonResponse(200, {}))).error, 'Unexpected response from X');
   assert.equal((await run(jsonResponse(400, { errors: [{ message: 'Query: Unspecified' }] }))).systemic, true);
   const item = await run(jsonResponse(200, { errors: [{ code: 139, message: 'Some item error' }] }));
   assert.equal(item.systemic, undefined);
@@ -652,7 +654,7 @@ ${topLevelFunction('readPreviewState')}
 // Runs the real cleanup worker on a fixture page in headless Chrome, with DeleteTweet stubbed.
 // `run` is page JS that starts the worker; whatever it puts in window.__xbcOut after
 // `waitMs` comes back parsed.
-async function runWorkerPage({ run, extraHtml = '', waitMs = 15000 }) {
+async function runWorkerPage({ run, extraHtml = '', waitMs = 15000, fixture = 'media', fixtureHtml = null, deleteResponse = null }) {
   const chrome = findChrome();
   if (!chrome) return null;
   const http = await import('node:http');
@@ -682,15 +684,15 @@ ${run}
       req.on('data', c => { body += c; });
       req.on('end', () => {
         deleted.push(JSON.parse(body).variables.tweet_id);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ data: { delete_tweet: { tweet_results: {} } } }));
+        res.writeHead(deleteResponse?.status || 200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(deleteResponse?.body || { data: { delete_tweet: { tweet_results: {} } } }));
       });
       return;
     }
     if (url.pathname.startsWith('/x-web/x-web/entry-client')) { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(''); return; }
     if (url.pathname === '/__harness.js') { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(harness); return; }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(`<!doctype html><html lang="en"><head><script src="/x-web/x-web/entry-client-fixture.js"></script></head><body>${read('tests/fixtures/new-layout/media.html')}${extraHtml}<script src="/__harness.js"></script></body></html>`);
+    res.end(`<!doctype html><html lang="en"><head><script src="/x-web/x-web/entry-client-fixture.js"></script></head><body>${fixtureHtml ?? read(`tests/fixtures/new-layout/${fixture}.html`)}${extraHtml}<script src="/__harness.js"></script></body></html>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'xbc-worker-'));
@@ -729,6 +731,39 @@ test('Selected cleanup goes through the API even when an X error banner is on th
   assert.deepEqual(state.failedItems, []);
 });
 
+test('Classic layout selected cleanup falls back to the visible post menu after an API failure', async () => {
+  const fixtureHtml = `
+    <nav><a data-testid="AppTabBar_Profile_Link" href="/me_test">Profile</a></nav>
+    <main data-testid="primaryColumn"><article data-testid="tweet">
+      <div data-testid="User-Name"><a href="/me_test">@me_test</a></div>
+      <a href="/me_test/status/42"><time datetime="2026-12-20">Dec 20</time></a>
+      <div data-testid="tweetText">Test post</div><button data-testid="caret">More</button>
+    </article></main>`;
+  const result = await runWorkerPage({ fixtureHtml, deleteResponse: { status: 403, body: { errors: [{ code: 353, message: 'CSRF' }] } }, run: `
+    const article = document.querySelector('article');
+    article.querySelector('[data-testid="caret"]').addEventListener('click', () => {
+      const menu = document.createElement('button');
+      menu.setAttribute('role', 'menuitem'); menu.textContent = 'Delete';
+      document.body.appendChild(menu);
+      menu.addEventListener('click', () => {
+        menu.remove();
+        const confirm = document.createElement('button');
+        confirm.setAttribute('data-testid', 'confirmationSheetConfirm'); confirm.textContent = 'Confirm';
+        document.body.appendChild(confirm);
+        confirm.addEventListener('click', () => { confirm.remove(); article.remove(); });
+      });
+    });
+    runCleanupWorker('selected', 'tweets', [{ id: '42', author: 'me_test', text: 'Test post', url: '/me_test/status/42' }], { username: 'me_test' }, false, 'fast', 'fast', []);
+    setTimeout(() => { window.__xbcOut = { state: readCleanupState(), articlePresent: !!document.querySelector('article') }; }, 14000);
+  ` });
+  if (!result) return;
+  assert.deepEqual(result.deleted, ['42']);
+  assert.equal(result.out.state.via, 'dom');
+  assert.equal(result.out.state.successCount, 1);
+  assert.deepEqual(result.out.state.failedItems, []);
+  assert.equal(result.out.articlePresent, false);
+});
+
 test('A running cleanup saves its progress to History, so closing the X tab mid-job keeps a record', async () => {
   const result = await runWorkerPage({
     // Safe speed sends two per cycle, so the third lands after the first checkpoint.
@@ -752,16 +787,14 @@ test('A running cleanup saves its progress to History, so closing the X tab mid-
   assert.equal(since1.length, 2, 'and only the new ones since its last read');
 });
 
-test('Job tab marker prefixes the title, survives X rewriting it, warns before leaving, and clears', () => {
+test('Job tab marker updates the title on state changes, warns before leaving, and clears', () => {
   const listeners = {};
-  let observerCb = null;
   const doc = { title: 'Home / X', head: {}, documentElement: {} };
   const win = {
     addEventListener: (type, fn) => { listeners[type] = fn; },
     removeEventListener: (type, fn) => { if (listeners[type] === fn) delete listeners[type]; }
   };
-  class FakeObserver { constructor(cb) { observerCb = cb; } observe() {} disconnect() { observerCb = null; } }
-  const setJobMarker = new Function('window', 'document', 'MutationObserver', `${topLevelFunction('setJobMarker')}; return setJobMarker;`)(win, doc, FakeObserver);
+  const setJobMarker = new Function('window', 'document', `${topLevelFunction('setJobMarker')}; return setJobMarker;`)(win, doc);
 
   setJobMarker('Scanning');
   assert.equal(doc.title, '🧹 Scanning · Home / X');
@@ -771,16 +804,241 @@ test('Job tab marker prefixes the title, survives X rewriting it, warns before l
   assert.ok(ev.prevented);
 
   doc.title = '(2) Notifications / X'; // X changes the title on its own
-  observerCb();
-  assert.equal(doc.title, '🧹 Scanning · (2) Notifications / X');
 
   setJobMarker('Paused');
-  assert.equal(doc.title, '⏸ Paused · (2) Notifications / X', 'Changing the label does not stack prefixes');
+  assert.equal(doc.title, '⏸ Paused · (2) Notifications / X');
+  setJobMarker('Deleting');
+  assert.equal(doc.title, '🧹 Deleting · (2) Notifications / X', 'Changing the label does not stack prefixes');
 
   win.__xbcMarker.clear(); // what the scanner and worker call when they finish
   assert.equal(doc.title, '(2) Notifications / X');
   assert.ok(!listeners.beforeunload, 'No leave warning once the job is over');
-  assert.equal(observerCb, null);
+});
+
+test('Job tab marker does not fight a page that restores its title (issue #5)', async () => {
+  const result = await runWorkerPage({ waitMs: 100, run: `
+    ${topLevelFunction('setJobMarker')}
+    document.title = 'Home / X';
+    let restorations = 0;
+    // Bound the competing observer so a regression fails the assertion instead of hanging Chrome.
+    const restoreTitle = new MutationObserver(() => {
+      if (document.title !== 'Home / X' && restorations < 100) {
+        restorations++;
+        document.title = 'Home / X';
+      }
+    });
+    restoreTitle.observe(document.head, { subtree: true, childList: true, characterData: true });
+    setJobMarker('Scanning');
+    setTimeout(() => {
+      window.__xbcOut = { restorations, title: document.title };
+      restoreTitle.disconnect();
+      window.__xbcMarker.clear();
+    }, 50);
+  ` });
+  if (!result) return;
+  assert.deepEqual(result.out, { restorations: 1, title: 'Home / X' });
+});
+
+test('Stopping an in-flight cleanup records the completed request and leaves other items retryable', async () => {
+  const result = await runWorkerPage({ run: `
+    const originalFetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (String(args[0]).includes('/DeleteTweet')) {
+        window.__xCleanerStop();
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      return originalFetch(...args);
+    };
+    runCleanupWorker('selected', 'media', ${WORKER_ITEMS}, { username: 'me_test' }, false, 'photo', 'fast', []);
+    setTimeout(() => {
+      window.__xbcOut = { state: readCleanupState(), history: window.__historyWrites.at(-1) };
+    }, 14000);
+  ` });
+  if (!result) return;
+  assert.equal(result.deleted.length, 1);
+  assert.equal(result.out.state.successCount, 1);
+  assert.equal(result.out.state.failedItems.length, 1);
+  assert.equal(result.out.history.total, 1);
+  assert.equal(result.out.history.status, 'stopped');
+});
+
+test('A delayed X timeline cannot complete as an empty scan before its records arrive', async () => {
+  const result = await runWorkerPage({ waitMs: 38000, run: `
+    ${topLevelFunction('startPreviewScanner')}
+    ${topLevelFunction('readPreviewState')}
+    const main = document.querySelector('main');
+    const contents = [...main.childNodes];
+    main.replaceChildren();
+    startPreviewScanner('media', { username: 'me_test' }, false, 'photo');
+    setTimeout(() => main.append(...contents), 26000);
+    setTimeout(() => { window.__xbcOut = readPreviewState(0); }, 37000);
+  ` });
+  if (!result) return;
+  assert.equal(result.out.count, 4);
+  assert.equal(result.out.done, true);
+});
+
+test('A scan waits for an unreadable post on a partially tagged timeline', async () => {
+  const result = await runWorkerPage({ fixture: 'posts', waitMs: 22000, run: `
+    ${topLevelFunction('installPostTagger')}
+    ${topLevelFunction('startPreviewScanner')}
+    ${topLevelFunction('readPreviewState')}
+    const meta = JSON.parse(document.getElementById('fixture').textContent);
+    const posts = [...document.querySelectorAll('[data-fixture-key]')].filter(el => meta.data.posts[el.getAttribute('data-fixture-key')]);
+    const attach = el => { el.__reactFiber$fixture = { memoizedProps: { tweetResults: meta.data.posts[el.getAttribute('data-fixture-key')] }, return: null }; };
+    posts.slice(0, -1).forEach(attach);
+    installPostTagger();
+    startPreviewScanner('tweets', { username: 'me_test' }, false);
+    setTimeout(() => attach(posts.at(-1)), 10000);
+    setTimeout(() => { window.__xbcOut = readPreviewState(0); }, 21000);
+  ` });
+  if (!result) return;
+  assert.equal(result.out.count, 3);
+  assert.equal(result.out.nlTagsMissing, false);
+  assert.equal(result.out.done, true);
+});
+
+test('Following reports an incomplete scan when X exposes fewer accounts than its exact count', async () => {
+  const result = await runWorkerPage({ fixture: 'following', waitMs: 17000, run: `
+    ${topLevelFunction('installPostTagger')}
+    ${topLevelFunction('startPreviewScanner')}
+    ${topLevelFunction('readPreviewState')}
+    const meta = JSON.parse(document.getElementById('fixture').textContent);
+    for (const el of document.querySelectorAll('[data-fixture-key]')) {
+      const person = meta.data.people[el.getAttribute('data-fixture-key')];
+      if (person) el.__reactFiber$fixture = { memoizedProps: { fields: person }, return: null };
+    }
+    installPostTagger();
+    startPreviewScanner('unfollow', { username: 'me_test', stats: { following: 5 } }, false);
+    setTimeout(() => { window.__xbcOut = readPreviewState(0); }, 16000);
+  ` });
+  if (!result) return;
+  assert.equal(result.out.count, 3);
+  assert.equal(result.out.done, false);
+  assert.equal(result.out.running, false);
+  assert.match(result.out.issue, /entire following list/);
+});
+
+test('Panel polling coalesces concurrent calls while a read is pending', async () => {
+  let reads = 0, markers = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const pollLoop = new Function('pollJob', 'syncJobMark', `let pollInFlight = null; ${topLevelFunction('pollLoop')}\nreturn pollLoop;`)(
+    async () => { reads++; await gate; }, async () => { markers++; }
+  );
+  const calls = [pollLoop(), pollLoop(), pollLoop()];
+  assert.equal(reads, 1);
+  release();
+  await Promise.all(calls);
+  assert.equal(markers, 1);
+  await pollLoop();
+  assert.equal(reads, 2);
+});
+
+test('Completed cleanup time is frozen and success polling returns only new IDs', () => {
+  const worker = { startedAt: 1000, completedAt: 7000, pausedTotalMs: 1000, succeededIds: new Set(['a', 'b', 'c']), succeededOrder: ['a', 'b', 'c'] };
+  const read = new Function('window', 'document', 'Date', `${topLevelFunction('readCleanupState')}\nreturn readCleanupState;`)(
+    { __xCleaner: worker }, { hidden: false, visibilityState: 'visible' }, { now: () => 90000 }
+  );
+  assert.equal(read(1).activeMs, 5000);
+  assert.deepEqual(read(1).newSucceeded, ['b', 'c']);
+  assert.deepEqual(read(3).newSucceeded, []);
+});
+
+test('Job startup recognizes a cleanup or scan belonging to another panel', async () => {
+  const makeCheck = (refs, job, ownScan = false, tabExists = true) => {
+    const chrome = {
+      storage: { local: { get: async () => refs } },
+      tabs: { get: async id => {
+        if (!tabExists) throw new Error('Closed');
+        return { id, url: 'https://x.com/me_test', status: 'complete' };
+      } },
+      scripting: { executeScript: async ({ func, args }) => {
+        const window = { __xCleaner: job, __xbcPreview: job };
+        const run = new Function('window', `return (${func.toString()});`)(window);
+        return [{ result: run(...args) }];
+      } }
+    };
+    return new Function('chrome', 'activeScanType', `
+      const cleanupRunning = false, activeTab = { id: 1 }, X_URL = /^https:\\/\\/x\\.com\\//;
+      ${topLevelFunction('otherJobRunning')}
+      return otherJobRunning;
+    `)(chrome, ownScan ? 'tweets' : null);
+  };
+  assert.equal(await makeCheck({ activeTabId: 2 }, { interval: 1 })(), true);
+  assert.equal(await makeCheck({ activeTabId: 2 }, { historySaved: true })(), true);
+  assert.equal(await makeCheck({ activeTabId: 2 }, { historySaved: true, historyPersisted: true })(), false);
+  assert.equal(await makeCheck({ activeTabId: 2 }, { interval: 1 }, false, false)(), false);
+  assert.equal(await makeCheck({ activePreviewSession: { tabId: 2 } }, { interval: 1 })(), true);
+  assert.equal(await makeCheck({ activePreviewSession: { tabId: 1 } }, { interval: 1 }, true)(), false);
+});
+
+test('Restoring a partial session marks its cached scan incomplete and remembers extra selections', async () => {
+  const saved = {
+    cacheOwner: 'me_test', currentType: 'tweets', profileMetaCache: {},
+    tabCache: { tweets: { items: [{ id: '1', selected: true }], itemCount: 3, selectedIds: ['3'], scanState: 'done' } }
+  };
+  const chrome = { storage: { session: { get: async () => ({ session: saved }) } } };
+  const restore = new Function('chrome', `
+    const SESSION_KEY = 'session', TYPES = ['tweets'];
+    let currentType = 'tweets', profileMetaCache = {}, cacheOwner = null, tabCache = {}, lastDoneResult = null;
+    ${topLevelFunction('restoreSession')}
+    return async () => { await restoreSession(); return { cacheOwner, tabCache }; };
+  `)(chrome);
+  const { cacheOwner, tabCache } = await restore();
+  assert.equal(cacheOwner, 'me_test');
+  assert.equal(tabCache.tweets.scanState, 'stopped');
+  assert.equal(tabCache.tweets.restoredItemCount, 3);
+  assert.deepEqual(tabCache.tweets.restoredSelectedIds, ['3']);
+  assert.match(tabCache.tweets.stopReason, /Only part/);
+});
+
+test('CSV exports escape spreadsheet formulas and preserve ordinary CSV quoting', () => {
+  for (const source of [sidepanelJs, historyJs]) {
+    const match = source.match(/function csvEscape\(value\) \{[\s\S]*?\n\}/);
+    const escape = new Function(`${match[0]}; return csvEscape;`)();
+    assert.equal(escape('=1+1'), "'=1+1");
+    assert.equal(escape(' +1'), "' +1");
+    assert.equal(escape('@handle'), "'@handle");
+    assert.equal(escape(-1), '-1');
+    assert.equal(escape('hello, world'), '"hello, world"');
+    assert.equal(escape('say "hi"'), '"say ""hi"""');
+  }
+});
+
+test('Links from scanned records and history are restricted to HTTPS X URLs', () => {
+  for (const source of [sidepanelJs, historyJs]) {
+    const match = source.match(/function safeXUrl\(value\) \{[\s\S]*?\n\}/);
+    const safe = new Function(`${match[0]}; return safeXUrl;`)();
+    assert.equal(safe('/user/status/42'), 'https://x.com/user/status/42');
+    assert.equal(safe('https://twitter.com/user/status/42'), 'https://twitter.com/user/status/42');
+    for (const url of ['javascript:alert(1)', '//example.com', 'https://x.com.evil.test', 'http://x.com', 'https://evil.test@x.com']) assert.equal(safe(url), '');
+  }
+  const mediaMatch = sidepanelJs.match(/function safeMediaUrl\(value\) \{[\s\S]*?\n\}/);
+  const media = new Function(`${mediaMatch[0]}; return safeMediaUrl;`)();
+  assert.equal(media('https://pbs.twimg.com/media/photo.jpg'), 'https://pbs.twimg.com/media/photo.jpg');
+  assert.equal(media('https://abs.twimg.com/profile_images/photo.jpg'), 'https://abs.twimg.com/profile_images/photo.jpg');
+  assert.equal(media('https://example.com/avatar.jpg'), '');
+  assert.equal(media('data:image/svg+xml,hello'), '');
+});
+
+test('Selection updates preserve rendered row and checkbox identity', () => {
+  const checked = [];
+  const attrs = [];
+  const rows = [false, false].map((_, index) => {
+    const checkbox = { checked: false };
+    return {
+      checkbox, classList: { toggle: (name, value) => { assert.equal(name, 'selected'); checked[index] = value; } },
+      setAttribute: (name, value) => { assert.equal(name, 'aria-selected'); attrs[index] = value; },
+      querySelector: () => checkbox
+    };
+  });
+  const update = new Function('$', 'cachedFiltered', 'isSelectable', `${topLevelFunction('updateRenderedSelection')}\nreturn updateRenderedSelection;`)(
+    () => ({ children: rows }), [{ selected: true }, { selected: true, protected: true }], item => !item.protected
+  );
+  update();
+  assert.deepEqual(checked, [true, false]);
+  assert.deepEqual(attrs, ['true', 'false']);
+  assert.deepEqual(rows.map(row => row.checkbox.checked), [true, false]);
 });
 
 test('One scan at a time: switching types stops the running scan, and only its own scanner resumes', () => {

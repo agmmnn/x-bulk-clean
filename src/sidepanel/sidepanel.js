@@ -7,6 +7,9 @@ const $ = (id) => document.getElementById(id);
 
 let activeTab = null;
 let activeAccount = null;
+let cacheOwner = null;
+let accountProbe = 0;
+let jobStarting = false;
 let currentType = 'tweets';
 let viewMode = 'idle'; // 'idle' | 'scanning' | 'paused' | 'stopped' | 'review' | 'deleting' | 'done'
 let activeScanType = null;
@@ -14,9 +17,11 @@ let cleanupRunning = false;
 let cleanupPaused = false;
 let cleanupType = null;
 let pollTimer = null;
+let pollInFlight = null;
 let pollMisses = 0;
 let cleanupJob = null;      // { type, mode, items, succeeded: Set } for the running cleanup
 let lastScannerType = null; // which type's scanner is loaded in the X tab (only that one can resume)
+let previousScanTabId = null;
 let jobMarkKey = null;      // what the X tab is currently marked with (see setJobMarker)
 let doneCollapseTimer = null;
 let renderedCount = RENDER_BATCH;
@@ -30,15 +35,18 @@ let lastDetectStatus = null; // null | 'loading' | 'logged_out' | 'error' | 'new
 let defaultAutoCsv = true;
 let defaultCleanupSpeed = 'safe';
 let currentSort = 'newest';
-let tabCache = Object.fromEntries(TYPES.map(t => [t, {
-  items: [],
-  estimatedTotal: null,
-  scannedAt: null,
-  scanDurationSec: null,
-  replyScope: 'fast',
-  mediaScope: 'photo',
-  scanState: 'idle' // 'idle' | 'paused' | 'stopped' | 'done'
-}]));
+function emptyTabCache() {
+  return Object.fromEntries(TYPES.map(t => [t, {
+    items: [],
+    estimatedTotal: null,
+    scannedAt: null,
+    scanDurationSec: null,
+    replyScope: 'fast',
+    mediaScope: 'photo',
+    scanState: 'idle'
+  }]));
+}
+let tabCache = emptyTabCache();
 
 // Filter & selection state
 let datePreset = 'all';
@@ -49,7 +57,7 @@ let lastClickedIndex = null;
 let cachedFiltered = [];
 
 // Bottom sheet & Done state
-let sheetMode = 'selected'; // 'selected' | 'bulkAll' | 'retry'
+let sheetContext = null;
 let requireTypedDelete = false;
 let lastDoneResult = null; // { jobId, type, succeeded, failedItems, backup }
 
@@ -242,25 +250,33 @@ function formatRelativeTime(ts) {
   return `${Math.round(hrs / 24)}d ago`;
 }
 
+const itemDateFormatter = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 function formatItemDate(value) {
   if (!value) return '';
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return '';
-  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' }).format(d);
+  return itemDateFormatter.format(d);
 }
 
 // === Session & Whitelist Storage ===
 
 let saveSessionTimer = null;
+let sessionSaveChain = Promise.resolve();
 function scheduleSessionSave() {
   clearTimeout(saveSessionTimer);
-  saveSessionTimer = setTimeout(async () => {
-    try {
+  saveSessionTimer = setTimeout(() => {
+    sessionSaveChain = sessionSaveChain.then(async () => {
       const compactTabs = {};
       for (const t of TYPES) {
         const c = tabCache[t];
+        const selectedIds = [...(c.restoredSelectedIds || [])];
+        for (let i = 2500; i < c.items.length; i++) {
+          if (c.items[i].selected) selectedIds.push(c.items[i].id);
+        }
         compactTabs[t] = {
           items: (c.items || []).slice(0, 2500),
+          itemCount: c.restoredItemCount ?? c.items.length,
+          selectedIds,
           estimatedTotal: c.estimatedTotal,
           scannedAt: c.scannedAt,
           scanDurationSec: c.scanDurationSec ?? null,
@@ -273,6 +289,7 @@ function scheduleSessionSave() {
       await chrome.storage.session.set({
         [SESSION_KEY]: {
           currentType,
+          cacheOwner,
           profileMetaCache,
           tabCache: compactTabs,
           lastDoneResult: lastDoneResult ? {
@@ -284,7 +301,7 @@ function scheduleSessionSave() {
           } : null
         }
       });
-    } catch (_) {}
+    }).catch(() => {});
   }, 250);
 }
 
@@ -297,18 +314,24 @@ async function restoreSession() {
     if (saved.profileMetaCache && typeof saved.profileMetaCache === 'object') {
       profileMetaCache = saved.profileMetaCache;
     }
+    const knownHandles = Object.keys(profileMetaCache);
+    cacheOwner = saved.cacheOwner || (knownHandles.length === 1 ? knownHandles[0] : null);
     if (saved.tabCache) {
       for (const t of TYPES) {
         if (saved.tabCache[t]) {
+          const savedCache = saved.tabCache[t];
+          const items = Array.isArray(savedCache.items) ? savedCache.items : [];
+          const truncated = savedCache.itemCount > items.length;
           tabCache[t] = {
-            items: Array.isArray(saved.tabCache[t].items) ? saved.tabCache[t].items : [],
+            items,
             estimatedTotal: saved.tabCache[t].estimatedTotal ?? null,
             scannedAt: saved.tabCache[t].scannedAt ?? null,
             scanDurationSec: saved.tabCache[t].scanDurationSec ?? null,
             replyScope: saved.tabCache[t].replyScope || 'fast',
             mediaScope: saved.tabCache[t].mediaScope || 'photo',
-            scanState: saved.tabCache[t].scanState || 'idle',
-            stopReason: saved.tabCache[t].stopReason || null
+            scanState: truncated ? 'stopped' : savedCache.scanState || 'idle',
+            stopReason: truncated ? 'Only part of the previous scan is cached. Scan again to recover the full list.' : savedCache.stopReason || null,
+            ...(truncated ? { restoredItemCount: savedCache.itemCount, restoredSelectedIds: savedCache.selectedIds || [] } : {})
           };
         }
       }
@@ -399,7 +422,7 @@ async function waitForPrimaryColumn(tabId, timeoutMs = 7000) {
       const res = await chrome.scripting.executeScript({
         target: { tabId },
         // `main article` covers X's new (x-web) layout, which has no data-testid attributes.
-        func: () => document.readyState === 'complete' && !!document.querySelector('[data-testid="primaryColumn"], main article')
+        func: () => document.readyState === 'complete' && !!document.querySelector('[data-testid="primaryColumn"], main article, main section[aria-labelledby], main li [role="link"], main a[href*="/photo/"], main a[href*="/video/"]')
       });
       if (res?.[0]?.result) return true;
     } catch (_) {}
@@ -734,6 +757,22 @@ function syncAccountChrome() {
 
 function renderAccount(accountResult, hasXTab = false) {
   const ready = !!accountResult?.username;
+  if (ready) {
+    const owner = accountResult.username.toLowerCase();
+    if (cacheOwner !== owner) {
+      if (cacheOwner || TYPES.some(type => tabCache[type].items.length)) {
+        tabCache = emptyTabCache();
+        cachedFiltered = [];
+        lastDoneResult = null;
+        lastScannerType = null;
+        lastClickedIndex = null;
+        $('confirmSheet').close();
+        setView('idle');
+      }
+      cacheOwner = owner;
+      scheduleSessionSave();
+    }
+  }
   activeAccount = ready ? accountResult : null;
   lastDetectStatus = ready ? null : (accountResult?._status || (hasXTab ? 'logged_out' : null));
 
@@ -758,10 +797,12 @@ function renderAccount(accountResult, hasXTab = false) {
     $('profileInitials').textContent = (activeAccount.displayName || activeAccount.username || 'X').slice(0, 2);
 
     const pAvatar = $('profileAvatar');
-    if (activeAccount.avatarUrl) {
+    const avatarUrl = safeMediaUrl(activeAccount.avatarUrl);
+    if (avatarUrl) {
       pAvatar.onload = () => { pAvatar.classList.add('visible'); $('profileInitials').hidden = true; };
       pAvatar.onerror = () => { pAvatar.classList.remove('visible'); $('profileInitials').hidden = false; };
-      pAvatar.src = activeAccount.avatarUrl;
+      pAvatar.referrerPolicy = 'no-referrer';
+      if (pAvatar.src !== avatarUrl) pAvatar.src = avatarUrl;
     } else {
       pAvatar.classList.remove('visible');
       pAvatar.removeAttribute('src');
@@ -769,7 +810,8 @@ function renderAccount(accountResult, hasXTab = false) {
     }
 
     const bannerEl = $('profileBanner');
-    bannerEl.style.backgroundImage = activeAccount.bannerUrl ? `url("${activeAccount.bannerUrl.replace(/"/g, '%22')}")` : '';
+    const bannerUrl = safeMediaUrl(activeAccount.bannerUrl);
+    bannerEl.style.backgroundImage = bannerUrl ? `url("${bannerUrl.replace(/"/g, '%22')}")` : '';
 
     const s = activeAccount.stats || {};
     const hasPosts = s.posts != null;
@@ -843,7 +885,7 @@ function showError(msg) {
 }
 
 async function ensurePreviewPage(type, scopeOverride = null) {
-  activeTab = await findActiveXTab();
+  if (!activeTab) activeTab = await findActiveXTab();
   if (!activeTab || !activeAccount?.username) return null;
   const domain = activeTab.url.includes('twitter.com') ? 'twitter.com' : 'x.com';
   const mScope = scopeOverride || currentCache('media')?.mediaScope || selectedMediaScope();
@@ -860,7 +902,7 @@ async function ensurePreviewPage(type, scopeOverride = null) {
   const current = type === 'media'
     ? (activeTab.url || '').replace(/#.*$/, '').replace(/\/$/, '')
     : (activeTab.url || '').replace(/[?#].*$/, '').replace(/\/$/, '');
-  const alreadyOnLikes = type === 'likes' && /\/(i\/history\/likes|[^/]+\/likes)$/i.test(current);
+  const alreadyOnLikes = type === 'likes' && (current.toLowerCase() === target.toLowerCase() || /\/i\/history\/likes$/i.test(current));
   const alreadyOnBookmarks = type === 'bookmarks' && /\/(i\/bookmarks|i\/history)$/i.test(current);
   let alreadyOnMediaPhotos = false;
   if (type === 'media' && mScope !== 'video' && new RegExp(`/${activeAccount.username}/media(\\?filter=photo)?$`, 'i').test(current)) {
@@ -886,9 +928,16 @@ async function ensurePreviewPage(type, scopeOverride = null) {
 // scanner (in the extension's isolated world) can read. The scanner asks for a fresh pass
 // by dispatching "xbc:tag-posts"; dispatchEvent is synchronous, so tags are ready on return.
 function installPostTagger() {
-  if (window.__xbcPostTagger) return true;
+  if (window.__xbcPostTagger) {
+    window.__xbcPostTagger.tagPosts(true);
+    window.__xbcPostTagger.tagPeople(true);
+    return true;
+  }
+  let fiberKey = null;
   const fiberOf = el => {
+    if (fiberKey && el[fiberKey]) return el[fiberKey];
     const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+    if (key) fiberKey = key;
     return key ? el[key] : null;
   };
   // The nearest timeline result for this post: { rest_id, permalink: { restId }, result: { reply_to_results } }.
@@ -904,12 +953,12 @@ function installPostTagger() {
     }
     return null;
   };
-  const tagPosts = () => {
+  const tagPosts = (force = false) => {
     for (const article of document.querySelectorAll('main article')) {
       if (article.parentElement?.closest('article')) continue; // quoted post
       const host = article.closest('[data-href*="/status/"]') || article;
       const shownId = (host.getAttribute('data-href') || location.pathname).match(/\/status\/(\d+)/)?.[1] || '';
-      if (!shownId || (host.dataset.xbcShown === shownId && host.dataset.xbcKind)) continue;
+      if (!shownId || (!force && host.dataset.xbcShown === shownId && host.dataset.xbcKind)) continue;
       let tr = null;
       try { tr = tweetResultsFor(article); } catch (_) {}
       const resultShownId = tr?.permalink?.restId || tr?.rest_id;
@@ -931,20 +980,27 @@ function installPostTagger() {
     }
     return null;
   };
-  const tagPeople = () => {
+  const tagPeople = (force = false) => {
     for (const cell of document.querySelectorAll('main li [role="link"][data-href]')) {
       const handle = (cell.getAttribute('data-href') || '').match(/^\/([A-Za-z0-9_]{1,15})$/)?.[1];
-      if (!handle || cell.dataset.xbcUserHandle === handle) continue;
+      if (!handle || (!force && cell.dataset.xbcUserHandle === handle)) continue;
       let fields = null;
       try { fields = followFieldsFor(cell); } catch (_) {}
-      if (!fields) continue;
+      if (!fields) {
+        delete cell.dataset.xbcUserHandle;
+        continue;
+      }
       cell.dataset.xbcUserId = fields.id;
       cell.dataset.xbcFollowing = fields.is_viewer_follows_user ? '1' : '0';
       cell.dataset.xbcFollowsYou = fields.is_user_follows_viewer ? '1' : '0';
       cell.dataset.xbcUserHandle = handle;
     }
   };
-  const tagAll = () => { tagPosts(); tagPeople(); };
+  const tagAll = event => {
+    if (event?.detail === 'people') tagPeople();
+    else if (event?.detail === 'posts') tagPosts();
+    else { tagPosts(); tagPeople(); }
+  };
   document.addEventListener('xbc:tag-posts', tagAll);
   window.__xbcPostTagger = { tagPosts, tagPeople };
   tagAll();
@@ -971,10 +1027,33 @@ async function executeInTab(func, args = []) {
   }
 }
 
+// Another window can have its own panel. Inspect its job before changing tabs or starting work.
+async function otherJobRunning() {
+  const refs = await chrome.storage.local.get(['activeTabId', 'activePreviewSession']);
+  for (const [id, kind] of [[refs.activeTabId, 'cleanup'], [refs.activePreviewSession?.tabId, 'scan']]) {
+    if (id == null) continue;
+    if (kind === 'cleanup' && cleanupRunning && activeTab?.id === id) continue;
+    if (kind === 'scan' && activeScanType && activeTab?.id === id) continue;
+    try {
+      const tab = await chrome.tabs.get(id);
+      if (!X_URL.test(tab.url || '')) continue;
+      if (tab.status === 'loading') return true;
+      const result = await chrome.scripting.executeScript({ target: { tabId: id }, func: jobKind => {
+        const job = jobKind === 'cleanup' ? window.__xCleaner : window.__xbcPreview;
+        return !!((job?.interval && (jobKind === 'cleanup' || !job.paused)) || job?.busy || (jobKind === 'cleanup' && job?.historySaved && !job.historyPersisted && !job.historySaveError));
+      }, args: [kind] });
+      if (result?.[0]?.result) return true;
+    } catch (_) {
+      // A closed tab may have left a stale reference. A live inaccessible tab may still be working.
+      if (await chrome.tabs.get(id).catch(() => null)) return true;
+    }
+  }
+  return false;
+}
+
 // === Injected job marker (runs in X tab) ===
-// While a scan or cleanup runs, its X tab's title starts with "🧹 Scanning ·" (or Deleting,
-// Paused…) so it's easy to find in the tab strip, and closing or reloading the tab asks first.
-// X rewrites the title on navigation and notifications, so the prefix is put back when it does.
+// Mark the X tab's title when a job changes state, and warn before closing or reloading it.
+// Let the page change its own title between job state changes to avoid competing title writes.
 function setJobMarker(label) {
   const M = window.__xbcMarker || (window.__xbcMarker = {});
   const prefix = /^(?:🧹|⏸) [^·]{1,20} · /;
@@ -985,8 +1064,6 @@ function setJobMarker(label) {
   };
   M.clear = () => {
     M.label = '';
-    M.observer?.disconnect();
-    M.observer = null;
     if (M.onLeave) window.removeEventListener('beforeunload', M.onLeave);
     M.onLeave = null;
     apply();
@@ -1002,10 +1079,6 @@ function setJobMarker(label) {
       event.returnValue = '';
     };
     window.addEventListener('beforeunload', M.onLeave);
-  }
-  if (!M.observer) {
-    M.observer = new MutationObserver(apply);
-    M.observer.observe(document.head || document.documentElement, { subtree: true, childList: true, characterData: true });
   }
   apply();
   return true;
@@ -1257,7 +1330,7 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     return host.dataset.xbcShown === id ? (host.dataset.xbcKind || null) : null;
   };
   const nlRequestTags = () => {
-    try { document.dispatchEvent(new CustomEvent('xbc:tag-posts')); } catch (_) {}
+    try { document.dispatchEvent(new CustomEvent('xbc:tag-posts', { detail: type === 'unfollow' ? 'people' : 'posts' })); } catch (_) {}
   };
   const nlItem = (article, id, author, kind = null) => {
     const text = nlText(article);
@@ -1297,11 +1370,11 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     const style = document.createElement('style');
     style.id = '__xbcPreviewPerformance';
     style.textContent = type === 'media'
-      ? 'article[data-testid="tweet"] video{visibility:hidden!important}'
-      : 'article[data-testid="tweet"] [data-testid="tweetPhoto"],article[data-testid="tweet"] [data-testid="videoPlayer"],article[data-testid="tweet"] video{display:none!important}';
+      ? 'article[data-testid="tweet"] video,main article video{visibility:hidden!important}'
+      : 'article[data-testid="tweet"] [data-testid="tweetPhoto"],article[data-testid="tweet"] [data-testid="videoPlayer"],article[data-testid="tweet"] video{display:none!important}main article video,main article img[src*="pbs.twimg.com/media/"],main article img[src*="video_thumb"]{visibility:hidden!important}';
     (document.head || document.documentElement).appendChild(style);
     P.style = style;
-    document.querySelectorAll('article[data-testid="tweet"] video').forEach(v => { v.pause(); v.autoplay = false; v.preload = 'none'; });
+    document.querySelectorAll('article[data-testid="tweet"] video, main article video').forEach(v => { if (!v.paused) v.pause(); });
   };
 
   const finish = (reason, done = false) => {
@@ -1318,6 +1391,10 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
 
   const scanTick = () => {
     if (P.busy || P.paused || !P.interval) return;
+    if (account?.username && ownHandle() !== account.username.toLowerCase()) {
+      finish('The active X account changed. Scan again on the correct account.');
+      return;
+    }
     if (P.rateLimitUntil && Date.now() < P.rateLimitUntil) return;
     P.rateLimitUntil = 0;
     if (detectRateLimit()) {
@@ -1329,6 +1406,7 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
     P.busy = true;
     try {
       let added = 0;
+      let waitingTags = false;
       if (P.layout !== 'new' && isNewXLayout()) P.layout = 'new';
       const scopeRoot = document.querySelector('[data-testid="primaryColumn"]') || (P.layout === 'new' && document.querySelector('main')) || document;
       if (P.layout === 'new' && type === 'unfollow') {
@@ -1438,14 +1516,16 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
         nlRequestTags();
         const needsKind = type === 'tweets' || type === 'replies' || type === 'reposts';
         const articles = nlTopArticles(scopeRoot);
-        let tagged = 0;
+        let unreadable = 0;
         for (const article of articles) {
           const id = nlTweetId(article);
           if (!id || P.seen.has(id)) continue;
           const kind = nlKind(article, id);
-          if (kind) tagged++;
-          if (needsKind && !kind && !P.nlTagsMissing) continue; // not readable yet; try again next tick
           const author = nlAuthor(article);
+          if (needsKind && !kind && !P.nlTagsMissing) {
+            if (type === 'reposts' || (author && author === me)) unreadable++;
+            continue;
+          }
           if (type === 'likes' || type === 'bookmarks') {
             const action = type === 'likes' ? 'like' : 'bookmark';
             if (!nlOwn(article, `[data-engagement-action="${action}"] button[aria-pressed="true"]`).length) continue;
@@ -1463,11 +1543,12 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
           P.items.push(nlItem(article, id, author, kind));
           added++;
         }
-        if (!needsKind || P.nlTagsMissing || tagged || P.seen.size) {
+        if (!needsKind || P.nlTagsMissing || !unreadable) {
           P.nlUntaggedTicks = 0;
-        } else if (articles.length) {
+        } else {
           // Posts are on screen but X's data can't be read (X changed something). Tweets and
           // Replies fall back to listing every own post with a warning; Reposts can't be told apart.
+          waitingTags = true;
           P.nlUntaggedTicks++;
           if (P.nlUntaggedTicks >= 10) {
             if (type === 'reposts') {
@@ -1537,6 +1618,8 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
         for (const a of scopeRoot.querySelectorAll('li a[href*="/status/"], a[href*="/photo/"]')) {
           const href = a.getAttribute('href') || '';
           const id = href.match(/\/status\/(\d+)/)?.[1] || null;
+          const author = href.match(/^(?:https:\/\/(?:x\.com|twitter\.com))?\/([A-Za-z0-9_]{1,15})\/status\//)?.[1]?.toLowerCase();
+          if (!author || author !== me) continue;
           if (!id || P.seen.has(id)) continue;
           const img = a.querySelector('img[src]');
           const thumbUrl = img?.currentSrc || img?.src || '';
@@ -1619,17 +1702,34 @@ function startPreviewScanner(type, account, performanceMode, replyScope = 'fast'
 
       if (added > 0) P.lastAddedAt = Date.now();
       const loadingSpinner = !!scopeRoot.querySelector('[role="progressbar"]');
-      const hasEmptyState = !!scopeRoot.querySelector('[data-testid="emptyState"]');
-      const waitingInitialLoad = P.items.length === 0 && !hasEmptyState && (Date.now() - P.startedAt) < 15000;
-      const waitingSpinner = loadingSpinner && (Date.now() - P.lastAddedAt) < 25000;
-
-      if (!added && atBottom() && !waitingInitialLoad && !waitingSpinner) P.emptyCycles++;
-      else if (added > 0) P.emptyCycles = 0;
-      if (P.emptyCycles >= 6) {
-        finish('Scan complete', true);
+      const hasEmptyState = !!scopeRoot.querySelector('[data-testid="emptyState"]') ||
+        (P.layout === 'new' && !!scopeRoot.querySelector('section > h2 + div > h2 + p'));
+      const elapsed = Date.now() - P.startedAt;
+      // Following has an exact account count. A slow or backgrounded timeline must not
+      // report a successful empty scan while that account is known to follow people.
+      const expectingPeople = type === 'unfollow' && P.estimatedTotal > 0 && P.items.length === 0;
+      const waitingTimeline = P.layout === 'new' && P.items.length === 0 && !hasEmptyState &&
+        !scopeRoot.querySelector('article, section ul li, section ol li, [role="list"] [role="listitem"]');
+      if ((expectingPeople || waitingTimeline) && !document.hidden && elapsed >= 60000) {
+        finish('X did not load the list. Scan again when the page is ready.');
         return;
       }
-      if (!waitingInitialLoad) window.scrollBy(0, Math.max(520, window.innerHeight * 0.78));
+      const waitingInitialLoad = P.items.length === 0 && (expectingPeople || waitingTimeline || (!hasEmptyState && (elapsed < 15000 || document.hidden)));
+      const waitingSpinner = loadingSpinner && (Date.now() - P.lastAddedAt) < 25000;
+
+      if (!added && atBottom() && !waitingInitialLoad && !waitingSpinner && !waitingTags) P.emptyCycles++;
+      else P.emptyCycles = 0;
+      if (P.emptyCycles >= 6) {
+        if (type === 'unfollow' && P.estimatedTotal && P.items.length < P.estimatedTotal) {
+          finish('X did not display the entire following list. Scan again to check for missing accounts.');
+        } else {
+          finish('Scan complete', true);
+        }
+        return;
+      }
+      if (!waitingInitialLoad && !waitingTags) window.scrollBy(0, Math.max(120, window.innerHeight * 0.78));
+    } catch (_) {
+      finish('Scan paused by an unexpected page error. Try scanning again.');
     } finally {
       P.busy = false;
     }
@@ -1700,17 +1800,19 @@ function controlPreviewScanner(command, expectedType = null) {
 
 // === Injected Unified Cleanup Worker (Safe/Fast speed, Whitelist skip, Failed items tracking) ===
 
-function readCleanupState(succeededSince = 0) {
+function readCleanupState(succeededSince = 0, includeTargets = false) {
   const X = window.__xCleaner;
   if (!X) return null;
   const now = Date.now();
   const pausedMs = (X.pausedTotalMs || 0) + (X.paused && X.pauseStartedAt ? (now - X.pauseStartedAt) : 0);
-  const activeMs = Math.max(0, now - (X.startedAt || now) - pausedMs);
+  const activeMs = Math.max(0, (X.completedAt || now) - (X.startedAt || now) - pausedMs);
   return {
     jobId: X.jobId,
     action: X.action,
     mode: X.mode || 'selected',
     type: X.type || 'tweets',
+    account: X.account || null,
+    ...(includeTargets ? { targetItems: X.targetItems || [] } : {}),
     running: !!X.interval,
     paused: !!X.paused,
     issue: X.issue,
@@ -1727,7 +1829,8 @@ function readCleanupState(succeededSince = 0) {
     lastApiError: X.lastApiError || null,
     // IDs done so far, from succeededSince on, so the panel still knows them if the tab closes.
     succeededCount: X.succeededIds ? X.succeededIds.size : 0,
-    newSucceeded: X.succeededIds ? Array.from(X.succeededIds).slice(succeededSince) : []
+    newSucceeded: X.succeededOrder ? X.succeededOrder.slice(succeededSince)
+      : X.succeededIds && X.succeededIds.size > succeededSince ? Array.from(X.succeededIds).slice(succeededSince) : []
   };
 }
 
@@ -1739,7 +1842,10 @@ function controlCleanupWorker(command) {
 }
 
 function runCleanupWorker(mode, type, selectedItems, account, performanceMode, replyScope = 'fast', speed = 'safe', whitelistArr = []) {
-  if (window.__xCleaner?.interval) return { ok: false, error: 'Another cleanup is already running.' };
+  const previousJob = window.__xCleaner;
+  if (previousJob?.interval || previousJob?.busy || (previousJob?.historySaved && !previousJob.historyPersisted && !previousJob.historySaveError)) {
+    return { ok: false, error: 'Another cleanup is already running or saving its results.' };
+  }
   // X's new (x-web) layout: the post menu and confirm dialog differ and aren't mapped yet.
   // Refuse up front instead of running a job that silently deletes nothing.
   const newXLayout = !document.querySelector('[data-testid="primaryColumn"], article[data-testid="tweet"]')
@@ -1751,6 +1857,9 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   }
   if (window.__xbcPreview?.interval) clearInterval(window.__xbcPreview.interval);
   window.__xbcPreview?.style?.remove();
+  delete window.__xbcPreview;
+  delete window.__xbcPreviewStop;
+  delete window.__xbcPreviewResume;
 
   const isSelected = mode === 'selected';
   const fast = speed === 'fast';
@@ -1775,10 +1884,13 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     action,
     mode,
     type,
+    account,
+    targetItems: isSelected ? filteredSelected : [],
     totalTarget,
     backup: { tweets: [], replies: [], media: [], unliked: [], unbookmarked: [], unreposted: [], follows: [], unfollows: [] },
     processed: new Set(),
     succeededIds: new Set(),
+    succeededOrder: [],
     failedItems: [],
     interval: null,
     keepAlive: null,
@@ -1992,27 +2104,28 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         ...Array.from(document.querySelectorAll('link[rel="modulepreload"], link[rel="preload"][as="script"]')).map(l => l.href),
         ...(performance.getEntriesByType?.('resource') || []).map(e => e.name)
       ];
-      const queue = [...Array.from(document.scripts).map(sc => sc.src || ''), ...loaded].filter(isXScript);
-      const seen = new Set();
+      const queued = new Set([...Array.from(document.scripts).map(sc => sc.src || ''), ...loaded].filter(isXScript));
+      const queue = [...queued];
       let fetched = 0;
+      let cursor = 0;
       const deadline = Date.now() + 8000;
-      while (queue.length && fetched < 150 && Date.now() < deadline) {
+      while (cursor < queue.length && fetched < 150 && Date.now() < deadline) {
         // The new x-web bundle doesn't embed query IDs in this form, so there the built-in
         // IDs are used and the search can stop as soon as the token is found.
         if (xApi.bearer && (newXLayout || wanted.every(op => xApi.queryIds[op]))) break;
-        const url = queue.shift();
-        if (seen.has(url)) continue;
-        seen.add(url);
+        const url = queue[cursor++];
         let text = '';
+        fetched++;
         try {
-          const res = await fetch(url);
+          const res = await fetch(url, { signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
           if (!res.ok) continue;
           text = await res.text();
         } catch (_) { continue; }
-        fetched++;
         if (!xApi.bearer) {
           const m = text.match(/AAAAAAAAAAAAAAAAAAAAA[A-Za-z0-9%]{30,}/);
-          if (m) xApi.bearer = decodeURIComponent(m[0]);
+          if (m) {
+            try { xApi.bearer = decodeURIComponent(m[0]); } catch (_) {}
+          }
         }
         for (const op of wanted) {
           if (xApi.queryIds[op]) continue;
@@ -2023,7 +2136,13 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         if (/\/x-web\//.test(url)) {
           const dir = url.slice(0, url.lastIndexOf('/') + 1);
           for (const c of text.match(/(?:\.\/|assets\/)[\w-]+\.js/g) || []) {
-            try { queue.push(new URL(c, dir).href); } catch (_) {}
+            try {
+              const candidate = new URL(c, dir).href;
+              if (isXScript(candidate) && !queued.has(candidate)) {
+                queued.add(candidate);
+                queue.push(candidate);
+              }
+            } catch (_) {}
           }
         }
       }
@@ -2050,6 +2169,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       if (spec.rest) {
         res = await fetch(spec.rest, {
           method: 'POST',
+          signal: AbortSignal.timeout(30000),
           credentials: 'include',
           headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
           body: spec.body(id, item)
@@ -2058,6 +2178,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         const queryId = xApi.queryIds[spec.op];
         res = await fetch(`/i/api/graphql/${queryId}/${spec.op}`, {
           method: 'POST',
+          signal: AbortSignal.timeout(30000),
           credentials: 'include',
           headers: { ...headers, 'content-type': 'application/json' },
           body: JSON.stringify({ variables: spec.vars(id), queryId })
@@ -2074,7 +2195,10 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       const reset = Number(res.headers.get('x-rate-limit-reset')) * 1000;
       return { rateLimited: true, resetAt: reset > Date.now() ? reset : Date.now() + 15 * 60 * 1000 };
     }
-    if (res.ok && !errors.length) return { ok: true };
+    if (res.ok && !errors.length) {
+      if (json && typeof json === 'object' && (spec.rest ? typeof json.screen_name === 'string' : json.data && typeof json.data === 'object')) return { ok: true };
+      return { error: 'Unexpected response from X' };
+    }
     // 144 / 34 / 50: the post or account no longer exists, which is the outcome the user asked for.
     if (codes.includes(144) || codes.includes(34) || codes.includes(50)) return { ok: true, gone: true };
     const message = errors[0]?.message || `HTTP ${res.status}`;
@@ -2111,11 +2235,14 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       else X.backup.tweets.push(row);
     }
     X.succeededIds.add(id);
+    X.succeededOrder.push(id);
     X.successCount++;
     updateOverlay();
   };
   // Selected jobs work straight from the list of IDs: no scrolling or clicking needed.
   let apiQueueActive = isSelected && API_TYPES.has(type);
+  const apiQueue = selected.values();
+  let apiQueueDone = false;
   X.via = apiQueueActive ? 'api' : 'dom';
   const fallBackToDom = async reason => {
     if (newXLayout) {
@@ -2128,11 +2255,17 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   };
   const apiTick = async () => {
     if (!(await discoverApi())) { await fallBackToDom('could not read X session settings'); return; }
-    const pending = Array.from(selected.values()).filter(item => !X.processed.has(item.id));
     let handled = 0;
     const perCycle = fast ? 4 : 2;
-    for (const item of pending) {
-      if (!X.interval || X.paused || !apiQueueActive) break;
+    while (X.interval && !X.paused && apiQueueActive && !X.stopRequested) {
+      if (account?.username && ownHandle() !== account.username.toLowerCase()) {
+        await stop('The active X account changed. Cleanup stopped.');
+        return;
+      }
+      const next = apiQueue.next();
+      if (next.done) { apiQueueDone = true; break; }
+      const item = next.value;
+      if (X.processed.has(item.id)) continue;
       X.processed.add(item.id);
       const result = await apiAction(item.id, item);
       if (result.rateLimited) {
@@ -2149,10 +2282,10 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       }
       if (result.ok) recordSuccess(item.id, item);
       else X.lastApiError = result.error;
-      if (++handled >= perCycle) break;
+      if (++handled >= perCycle || X.processed.size === selected.size || X.stopRequested) break;
       await sleep(stepDelay(900));
     }
-    if (X.interval && Array.from(selected.keys()).every(id => X.processed.has(id))) {
+    if (X.interval && !X.stopRequested && (apiQueueDone || X.processed.size === selected.size)) {
       await stop(`Finished — ${X.successCount} ${progressVerb}`);
     }
   };
@@ -2173,8 +2306,9 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   // mid-job still leaves a record (and backup) of everything done so far.
   let saveChain = Promise.resolve();
   let checkpointTimer = null;
+  let checkpointCount = 0;
   const writeCheckpoint = async () => {
-    if (X.historySaved || !X.successCount) return;
+    if (X.historySaved || X.successCount === checkpointCount) return;
     const completedAt = Date.now(), jobCounts = counts();
     const total = jobCounts.tweets + jobCounts.replies + jobCounts.media + jobCounts.unliked + jobCounts.unbookmarked + jobCounts.unreposted + jobCounts.unfollows;
     const summary = {
@@ -2193,6 +2327,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         jobHistory: [summary, ...history.filter(job => job?.id !== X.jobId)],
         [`job_${X.jobId}`]: { ...summary, backup: X.backup }
       });
+      checkpointCount = total;
     } catch (_) {}
   };
   const scheduleCheckpoint = () => {
@@ -2251,20 +2386,26 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     return s ? `~${m}m ${s}s left` : `~${m}m left`;
   };
 
+  const verb = type === 'unfollow' ? 'Unfollowing' : type === 'likes' ? 'Unliking' : (type === 'reposts' || type === 'bookmarks') ? 'Removing' : 'Deleting';
+  const object = type === 'unfollow' ? 'accounts' : type;
+  const runningLabel = `${verb} ${object}`;
+
   const updateOverlay = () => {
-    scheduleCheckpoint();
+    if (X.successCount > checkpointCount) scheduleCheckpoint();
     const shadow = X.overlayHost?.shadowRoot;
     if (!shadow) return;
+    const card = shadow.querySelector('.c');
     const pct = totalTarget ? Math.min(100, Math.round((X.successCount / totalTarget) * 100)) : 0;
     shadow.getElementById('count').textContent = totalTarget
       ? `${X.successCount} of ${totalTarget} ${progressVerb} (${pct}%)`
       : `${X.successCount} ${progressVerb}`;
-    shadow.getElementById('eta').textContent = formatEtaText();
+    shadow.getElementById('eta').textContent = X.completedAt ? 'Completed' : formatEtaText();
     if (totalTarget) shadow.getElementById('fill').style.width = `${pct}%`;
     const pauseBtn = shadow.getElementById('pause');
     if (pauseBtn && X.interval) pauseBtn.textContent = X.paused ? 'Resume' : 'Pause';
     const kicker = shadow.querySelector('.k');
-    if (kicker && X.interval) kicker.textContent = X.paused ? 'X Bulk Clean paused' : 'X Bulk Clean running';
+    if (kicker && X.interval) kicker.textContent = X.paused ? 'Cleanup paused' : runningLabel;
+    if (card && X.interval) card.dataset.state = X.paused ? 'paused' : 'running';
   };
 
   const createOverlay = () => {
@@ -2273,49 +2414,63 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     host.id = '__xbcJobOverlay';
     host.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647';
     const shadow = host.attachShadow({ mode: 'open' });
-    const verb = type === 'unfollow' ? 'Unfollowing' : type === 'likes' ? 'Unliking' : (type === 'reposts' || type === 'bookmarks') ? 'Removing' : 'Deleting';
-    const object = type === 'unfollow' ? 'accounts' : type;
-    const title = isSelected ? `${verb} selected ${object}` : `${verb} all ${object}`;
+    const bgMatch = (getComputedStyle(document.body || document.documentElement).backgroundColor || '').match(/\d+/g);
+    const isDarkPage = bgMatch && bgMatch.length >= 3
+      ? ((Number(bgMatch[0]) * 299 + Number(bgMatch[1]) * 587 + Number(bgMatch[2]) * 114) / 1000) < 128
+      : window.matchMedia?.('(prefers-color-scheme: dark)').matches;
     shadow.innerHTML = `<style>
       *{box-sizing:border-box}
-      .c{width:300px;padding:14px;border:1px solid rgba(255,255,255,.12);border-radius:12px;background:rgba(17,19,23,.96);color:#f4f5f7;box-shadow:0 18px 48px rgba(0,0,0,.38);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-      .k{color:#7f9cff;font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
-      .c.paused .k,.c.done .k{color:#979cab}
-      h2{margin:5px 0 2px;font-size:15px}
-      .a{color:#979cab;font-size:11.5px}
-      .bar{height:4px;margin:10px 0 8px;overflow:hidden;border-radius:999px;background:rgba(255,255,255,.12)}
-      .fill{height:100%;width:0%;border-radius:inherit;background:#7f9cff;transition:width 220ms ease}
-      .c.indet .fill{width:100%;background:linear-gradient(90deg,transparent 0%,#7f9cff 45%,#c2d0ff 55%,transparent 100%);background-size:200% 100%;animation:sh 1.3s linear infinite}
-      .c.paused .fill,.c.done .fill{animation:none}
+      .c{--bg:#ffffff;--surface:#f5f6f8;--border:rgba(24,24,27,.11);--border-s:rgba(24,24,27,.18);--ink:#18181b;--ink-2:#4b4e57;--meta:#5e626e;--accent:#2f4fd0;--green:#15803d;--danger:#dc2626;--danger-bg:#fef2f2;--danger-b:rgba(220,38,38,.28);--amber:#b45309;width:288px;padding:12px 13px;border:1px solid var(--border-s);border-radius:12px;background:var(--bg);color:var(--ink);box-shadow:0 12px 34px rgba(0,0,0,.18);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+      .c[data-theme="dark"]{--bg:#111317;--surface:#191c22;--border:rgba(255,255,255,.11);--border-s:rgba(255,255,255,.18);--ink:#f4f5f7;--ink-2:#b8bcc8;--meta:#979cab;--accent:#7f9cff;--green:#4ade80;--danger:#f87171;--danger-bg:rgba(248,113,113,.14);--danger-b:rgba(248,113,113,.34);--amber:#fbbf24;box-shadow:0 14px 38px rgba(0,0,0,.42)}
+      .top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+      .eye{display:flex;align-items:center;gap:7px;min-width:0;font-size:11.5px;font-weight:700;color:var(--accent)}
+      .c[data-state="paused"] .eye,.c[data-state="rate"] .eye{color:var(--amber)}
+      .c[data-state="done"] .eye{color:var(--green)}
+      .k{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dot{width:8px;height:8px;border-radius:999px;background:currentColor;flex:none;position:relative}
+      .c[data-state="running"] .dot::after{content:"";position:absolute;inset:-3px;border-radius:inherit;border:2px solid currentColor;opacity:.5;animation:pr 1.4s ease-out infinite}
+      @keyframes pr{0%{transform:scale(.75);opacity:.7}100%{transform:scale(1.75);opacity:0}}
+      .a{color:var(--meta);font-size:11px;font-weight:500;white-space:nowrap;flex:none}
+      .cnt{margin-top:4px;font-size:13px;font-weight:650;color:var(--ink);font-variant-numeric:tabular-nums}
+      .bar{height:4px;margin:10px 0 8px;overflow:hidden;border-radius:999px;background:var(--border)}
+      .fill{height:100%;width:0%;border-radius:inherit;background:var(--accent);transition:width 220ms cubic-bezier(.23,1,.32,1),background-color 180ms ease}
+      .c[data-state="done"] .fill{background:var(--green);width:100%}
+      .c[data-state="paused"] .fill,.c[data-state="rate"] .fill{background:var(--amber)}
+      .c.indet[data-state="running"] .fill{width:100%;background:linear-gradient(90deg,transparent 0%,var(--accent) 45%,#38bdf8 55%,transparent 100%);background-size:200% 100%;animation:sh 1.3s linear infinite}
       @keyframes sh{from{background-position:200% 0}to{background-position:-200% 0}}
-      .m{display:flex;justify-content:space-between;gap:8px;color:#b8bcc8;font-size:11.5px;font-variant-numeric:tabular-nums}
-      .review{margin-top:10px;padding:11px;border:1px solid rgba(129,140,248,.42);border-radius:10px;background:radial-gradient(120% 130% at 0% 0%,rgba(99,102,241,.24),transparent 60%),radial-gradient(110% 120% at 100% 100%,rgba(236,72,153,.22),transparent 60%),rgba(255,255,255,.04)}
-      .review[hidden]{display:none}
-      .review-stars{color:#fbbf24;font-size:12px;letter-spacing:1px;margin-bottom:4px;filter:drop-shadow(0 0 6px rgba(251,191,36,.45))}
-      .review-copy{margin:0 0 9px;color:#f1f2f6;font-size:11.5px;line-height:1.45}
-      .review-cta{width:100%;min-block-size:36px;padding:6px 10px;display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:8px;background:linear-gradient(135deg,#4f46e5 0%,#7c3aed 55%,#db2777 100%);color:#ffffff;font:700 12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-decoration:none;box-shadow:0 5px 14px rgba(124,58,237,.35)}
-      .review-cta:hover{filter:brightness(1.08)}
-      .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
-      .btns.single{grid-template-columns:1fr}
-      button{min-block-size:34px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#f4f5f7;font:650 11.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;cursor:pointer}
-      button:hover{background:rgba(255,255,255,.14)}
+      .foot{display:flex;align-items:center;justify-content:space-between;gap:8px}
+      .eta{color:var(--meta);font-size:11.5px;font-variant-numeric:tabular-nums}
+      .btns{display:flex;gap:6px;flex:none}
+      button{height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--border-s);background:var(--bg);color:var(--ink);font:650 11.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;cursor:pointer;transition:background-color 120ms ease}
+      button:hover:not(:disabled){background:var(--surface)}
+      button.danger{border-color:var(--danger-b);background:var(--danger-bg);color:var(--danger)}
+      button.danger:hover:not(:disabled){filter:brightness(.96)}
       button[hidden]{display:none}
       button:disabled{opacity:.5;cursor:default}
+      .review{margin-top:10px;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);display:grid;gap:7px}
+      .review[hidden]{display:none}
+      .review-copy{margin:0;color:var(--ink-2);font-size:11.5px;line-height:1.4}
+      .review-cta{width:100%;height:30px;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;gap:5px;border-radius:8px;background:#2f4fd0;color:#ffffff;font:650 11.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-decoration:none}
+      .review-cta:hover{background:#243fb3}
+      @media(prefers-reduced-motion:reduce){.dot::after,.fill{animation:none!important;transition:none!important}}
     </style>
-    <section class="c ${totalTarget ? '' : 'indet'}" role="status" aria-live="polite">
-      <div class="k">X Bulk Clean running</div>
-      <h2>${title}</h2>
-      <div class="a"></div>
+    <section class="c ${totalTarget ? '' : 'indet'}" data-theme="${isDarkPage ? 'dark' : 'light'}" data-state="running" role="status" aria-live="polite">
+      <div class="top">
+        <div class="eye"><span class="dot" aria-hidden="true"></span><span class="k">${runningLabel}</span></div>
+        <span class="a"></span>
+      </div>
+      <div id="count" class="cnt">0 ${progressVerb}</div>
       <div class="bar"><div id="fill" class="fill"></div></div>
-      <div class="m"><span id="count">0 ${progressVerb}</span><span id="eta">Estimating…</span></div>
+      <div class="foot">
+        <span id="eta" class="eta">Estimating…</span>
+        <div id="btns" class="btns">
+          <button id="pause" type="button">Pause</button>
+          <button id="stop" class="danger" type="button">Stop</button>
+        </div>
+      </div>
       <div id="jobReview" class="review" hidden>
-        <div class="review-stars" aria-hidden="true">★★★★★</div>
         <p id="jobReviewCopy" class="review-copy"></p>
         <a id="jobReviewLink" class="review-cta" href="https://chromewebstore.google.com/detail/bcpkijoolaciolfegopiaifmoedbolgg/reviews" target="_blank" rel="noopener noreferrer">★ Rate on Chrome Web Store</a>
-      </div>
-      <div id="btns" class="btns">
-        <button id="pause" type="button">Pause</button>
-        <button id="stop" type="button">Stop</button>
       </div>
     </section>`;
     shadow.querySelector('.a').textContent = account?.username ? `@${account.username}` : 'Active account';
@@ -2333,7 +2488,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         if (box && !box.hidden) chrome.storage.local.set({ reviewPromptStatus: 'dismissed' }).catch(() => {});
         X.overlayHost?.remove();
       } else {
-        stop('Stopped by user');
+        window.__xCleanerStop?.();
       }
     });
     (document.body || document.documentElement).appendChild(host);
@@ -2359,6 +2514,10 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   };
 
   const stop = async reason => {
+    if (X.completedAt) return;
+    X.completedAt = Date.now();
+    if (X.paused && X.pauseStartedAt) X.pausedTotalMs += X.completedAt - X.pauseStartedAt;
+    X.pauseStartedAt = null;
     if (X.interval) clearInterval(X.interval);
     if (X.keepAlive) clearInterval(X.keepAlive);
     if (X.overlayTimer) clearInterval(X.overlayTimer);
@@ -2372,16 +2531,20 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
     const historySave = persist(reason);
     const shadow = X.overlayHost?.shadowRoot;
     if (shadow) {
-      shadow.querySelector('.c')?.classList.add('done');
-      shadow.querySelector('.k').textContent = reason;
+      const card = shadow.querySelector('.c');
+      const isRateLimit = /rate.?limit/i.test(reason || '');
+      if (card) card.dataset.state = isRateLimit ? 'rate' : 'done';
+      shadow.querySelector('.k').textContent = isRateLimit
+        ? 'X rate limit reached'
+        : /^Finished/i.test(reason || '') ? 'Cleanup complete' : (reason || 'Cleanup stopped');
+      shadow.getElementById('eta').textContent = isRateLimit ? 'Paused · try again later' : 'Completed';
       shadow.getElementById('pause').hidden = true;
-      shadow.getElementById('btns').classList.add('single');
       const stopBtn = shadow.getElementById('stop');
+      stopBtn.classList.remove('danger');
+      stopBtn.textContent = 'Dismiss';
+      stopBtn.disabled = false;
 
-      if (/rate.?limit/i.test(reason || '')) {
-        stopBtn.textContent = 'Dismiss';
-        stopBtn.disabled = false;
-      } else {
+      if (!isRateLimit) {
         const c = counts();
         const total = c.tweets + c.replies + c.media + c.unliked + c.unbookmarked + c.unreposted + c.unfollows;
         const eligible = (/^Finished/i.test(reason || '') && total >= 5) || (/Stopped by user/i.test(reason || '') && total >= 10);
@@ -2394,23 +2557,24 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           const noun = type === 'unfollow' ? 'accounts' : type;
           shadow.getElementById('jobReviewCopy').textContent = `${label} ${total.toLocaleString()} ${noun} for free. Saved you time?`;
           shadow.getElementById('jobReview').hidden = false;
-          stopBtn.textContent = 'Dismiss';
-          stopBtn.disabled = false;
         } else {
-          stopBtn.disabled = true;
           setTimeout(() => X.overlayHost?.remove(), 2200);
         }
       }
     }
     await historySave;
   };
-  window.__xCleanerStop = () => stop('Stopped by user');
+  window.__xCleanerStop = () => {
+    if (!X.interval || X.stopRequested) return;
+    X.stopRequested = true;
+    if (!X.busy) return stop('Stopped by user');
+  };
 
   if (performanceMode && !(type === 'media' && replyScope === 'photo')) {
     const style = document.createElement('style');
     style.textContent = type === 'media'
-      ? 'article[data-testid="tweet"] video{visibility:hidden!important}'
-      : 'article[data-testid="tweet"] [data-testid="tweetPhoto"],article[data-testid="tweet"] [data-testid="videoPlayer"],article[data-testid="tweet"] video{display:none!important}';
+      ? 'article[data-testid="tweet"] video,main article video{visibility:hidden!important}'
+      : 'article[data-testid="tweet"] [data-testid="tweetPhoto"],article[data-testid="tweet"] [data-testid="videoPlayer"],article[data-testid="tweet"] video{display:none!important}main article video,main article img[src*="pbs.twimg.com/media/"],main article img[src*="video_thumb"]{visibility:hidden!important}';
     (document.head || document.documentElement).appendChild(style);
     X.performanceStyle = style;
   }
@@ -2423,7 +2587,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
   const stepDelay = (base) => (fast ? Math.round(base * 0.55) : base);
 
   X.interval = setInterval(async () => {
-    if (X.busy || X.paused || !X.interval) return;
+    if (X.busy || X.paused || !X.interval || X.stopRequested) return;
     X.busy = true;
     try {
       // API jobs read each result from X's response. An error banner on the page (X's new layout
@@ -2487,7 +2651,12 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       let handled = 0;
       const maxPerCycle = fast ? 5 : ((type === 'likes' || type === 'bookmarks') ? 4 : (type === 'media' && replyScope === 'photo' ? 2 : 3));
       for (const { id, control, article, cell, href } of candidates) {
-        if (!X.interval || X.paused) break;
+        if (!X.interval || X.paused || X.stopRequested) break;
+        if (account?.username && ownHandle() !== account.username.toLowerCase()) {
+          await stop('The active X account changed. Cleanup stopped.');
+          return;
+        }
+        if (X.processed.has(id) || !control.isConnected) continue;
         X.processed.add(id);
         const snap = isSelected ? selected.get(id) : (type === 'unfollow' ? userSnap(cell) : article ? tweetSnap(article) : { id, url: href || `/${me || ''}/status/${id}` });
 
@@ -2496,6 +2665,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           if (await stopIfIssue(stepDelay(480))) break;
           X.backup.unliked.push({ id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || '', url: snap?.url || '', action: 'unliked', actionAt: new Date().toISOString() });
           X.succeededIds.add(id);
+          X.succeededOrder.push(id);
           X.successCount++;
           updateOverlay();
           await sleep(stepDelay(550));
@@ -2504,6 +2674,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           if (await stopIfIssue(stepDelay(480))) break;
           X.backup.unbookmarked.push({ id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || '', url: snap?.url || '', action: 'unbookmarked', actionAt: new Date().toISOString() });
           X.succeededIds.add(id);
+          X.succeededOrder.push(id);
           X.successCount++;
           updateOverlay();
           await sleep(stepDelay(550));
@@ -2521,6 +2692,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
               actionAt: new Date().toISOString()
             });
             X.succeededIds.add(id);
+            X.succeededOrder.push(id);
             X.successCount++;
             updateOverlay();
           }
@@ -2529,8 +2701,10 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           control.click();
           await sleep(stepDelay(500));
           if (await clickConfirm('unretweetConfirm')) {
+            if (await stopIfIssue(stepDelay(500))) break;
             X.backup.unreposted.push({ id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || '', url: snap?.url || '', action: 'unreposted', actionAt: new Date().toISOString() });
             X.succeededIds.add(id);
+            X.succeededOrder.push(id);
             X.successCount++;
             updateOverlay();
           }
@@ -2544,7 +2718,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
 
           const findStatusPostCaret = () => {
             const arts = Array.from(document.querySelectorAll('[data-testid="primaryColumn"] article[data-testid="tweet"]'));
-            const match = arts.find(a => tweetId(a) === id) || arts[0];
+            const match = arts.find(a => tweetId(a) === id && authorHandle(a) === me);
             const c = match?.querySelector('[data-testid="caret"]') || null;
             return (c && c.offsetParent !== null) ? { caret: c, article: match } : null;
           };
@@ -2585,8 +2759,8 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
                 await sleep(stepDelay(450));
                 const viewPostLink = Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => {
                   const h = el.getAttribute('href') || '';
-                  return h.includes(`/status/${id}`) || /\/status\/\d+$/.test(h);
-                }) || document.querySelector('a[role="menuitem"][href*="/status/"]');
+                  return h.match(/\/status\/(\d+)/)?.[1] === id;
+                });
                 if (viewPostLink) {
                   viewPostLink.click();
                   openedPostPage = true;
@@ -2602,6 +2776,11 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
             const modalArticle = openedPostPage
               ? (findStatusPostCaret()?.article || null)
               : (dialog?.querySelector('article[data-testid="tweet"]') || null);
+            const visibleId = modalArticle ? tweetId(modalArticle) : location.pathname.match(/\/status\/(\d+)/)?.[1];
+            if (visibleId !== id || (modalArticle && authorHandle(modalArticle) !== me)) {
+              await stop('Could not verify the photo post. Cleanup stopped before deleting it.');
+              return;
+            }
             const modalDate = modalArticle?.querySelector('time')?.getAttribute('datetime') || snap?.date || '';
             const modalText = modalArticle?.querySelector('[data-testid="tweetText"]')?.textContent || snap?.text || '';
             modalCaret.click();
@@ -2609,12 +2788,14 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
             if (await clickDeleteMenu()) {
               await sleep(stepDelay(450));
               if (await clickConfirm('confirmationSheetConfirm')) {
+                if (await stopIfIssue(stepDelay(600))) break;
                 X.backup.media.push({
                   id, date: modalDate, text: modalText, author: snap?.author || me || '',
                   url: snap?.url || `/${me || ''}/status/${id}`, mediaKind: 'photo',
                   action: 'deleted_photo', actionAt: new Date().toISOString()
                 });
                 X.succeededIds.add(id);
+                X.succeededOrder.push(id);
                 X.successCount++;
                 updateOverlay();
               }
@@ -2644,6 +2825,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
           if (await clickDeleteMenu()) {
             await sleep(stepDelay(450));
             if (await clickConfirm('confirmationSheetConfirm')) {
+              if (await stopIfIssue(stepDelay(600))) break;
               const standalone = type === 'replies' && snap?.classification === 'standalone';
               const row = {
                 id, date: snap?.date || '', text: snap?.text || '', author: snap?.author || me || '',
@@ -2656,6 +2838,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
               else if (type === 'replies' && !standalone) X.backup.replies.push(row);
               else X.backup.tweets.push(row);
               X.succeededIds.add(id);
+              X.succeededOrder.push(id);
               X.successCount++;
               updateOverlay();
             }
@@ -2666,6 +2849,7 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
         if (handled >= maxPerCycle) break;
       }
 
+      if (X.stopRequested) return;
       if (isSelected && X.successCount >= selected.size) {
         await stop(`Finished — ${X.successCount} ${progressVerb}`);
         return;
@@ -2673,14 +2857,17 @@ function runCleanupWorker(mode, type, selectedItems, account, performanceMode, r
       const cleanupLoading = !!scopeRoot.querySelector('[role="progressbar"]');
       const cleanupWaitingInit = X.successCount === 0 && (Date.now() - X.startedAt) < 12000;
       if (!candidates.length && atBottom() && !cleanupLoading && !cleanupWaitingInit) X.emptyCycles++;
-      else if (candidates.length > 0) X.emptyCycles = 0;
+      else X.emptyCycles = 0;
       if (X.emptyCycles >= 6) {
         await stop(`Finished — ${X.successCount} ${progressVerb}`);
         return;
       }
-      if (candidates.length <= handled && !(type === 'bookmarks' && handled > 0) && !cleanupWaitingInit) window.scrollBy(0, Math.max(520, window.innerHeight * 0.75));
+      if (candidates.length <= handled && !(type === 'bookmarks' && handled > 0) && !cleanupWaitingInit) window.scrollBy(0, Math.max(120, window.innerHeight * 0.75));
+    } catch (_) {
+      await stop('Cleanup stopped after an unexpected page error. Review failed items before retrying.');
     } finally {
       X.busy = false;
+      if (X.stopRequested && X.interval) await stop('Stopped by user');
     }
   }, cycleMs);
 
@@ -2854,7 +3041,7 @@ function openSettings(scrollToId = null) {
   settingsOpen = true;
   $('openSettingsBtn').classList.add('active');
   $('settingsNewDot').hidden = true;
-  const ver = chrome.runtime.getManifest?.().version || '1.8.1';
+  const ver = chrome.runtime.getManifest?.().version || '1.8.2';
   chrome.storage.local.set({ lastSeenSettingsVersion: ver }).catch(() => {});
   $('headerBrand').hidden = true;
   $('settingsBackBtn').hidden = false;
@@ -2924,6 +3111,7 @@ function setView(nextMode) {
 
 function selectCategoryTab(type, focusTab = false) {
   currentType = TYPES.includes(type) ? type : 'tweets';
+  renderedCount = RENDER_BATCH;
   const defaultOpts = sortOptionsForType();
   currentSort = defaultOpts[0][0];
   const tabs = Array.from(document.querySelectorAll('#categoryTabs [role="tab"]'));
@@ -3242,6 +3430,7 @@ function computeFilteredAndSorted() {
   const mediaOnly = !isFollow && $('filterMediaOnly').checked;
   const hasLinksOnly = !isFollow && $('filterHasLinks').checked;
   const hideProtected = isFollow && $('filterHideProtected').checked;
+  const photoView = isPhotoMediaView();
 
   const list = items.filter(item => {
     if (query) {
@@ -3254,10 +3443,12 @@ function computeFilteredAndSorted() {
       if (hideProtected && whitelist.has((item.username || item.id || '').toLowerCase())) return false;
       return true;
     }
-    if (isPhotoMediaView()) return true;
-    const time = item.date ? new Date(item.date).getTime() : null;
-    if (from && (!time || time < from)) return false;
-    if (to && (!time || time > to)) return false;
+    if (photoView) return true;
+    if (from || to) {
+      const time = item.date ? Date.parse(item.date) : null;
+      if (from && (!time || time < from)) return false;
+      if (to && (!time || time > to)) return false;
+    }
     if (minLikes !== null && (Number(item.likes) || 0) < minLikes) return false;
     if (mediaOnly && !item.hasMedia) return false;
     if (hasLinksOnly && !item.hasLinks) return false;
@@ -3274,12 +3465,15 @@ function computeFilteredAndSorted() {
   if (isFollow) {
     if (sort === 'az') list.sort((a, b) => (a.displayName || a.username || '').localeCompare(b.displayName || b.username || ''));
     else if (sort === 'notback') list.sort((a, b) => Number(!!a.followsYou) - Number(!!b.followsYou));
-  } else if (!isPhotoMediaView()) {
+  } else if (!photoView) {
     if (sort === 'recent') {
       // Preserve X's bookmark order (most recently bookmarked first)
-    } else if (sort === 'oldest') list.sort((a, b) => (new Date(a.date || 0).getTime()) - (new Date(b.date || 0).getTime()));
-    else if (sort === 'likes') list.sort((a, b) => (b.likes || 0) - (a.likes || 0));
-    else list.sort((a, b) => (new Date(b.date || 0).getTime()) - (new Date(a.date || 0).getTime()));
+    } else if (sort === 'likes') list.sort((a, b) => (b.likes || 0) - (a.likes || 0));
+    else {
+      const dates = new Map(list.map(item => [item, new Date(item.date || 0).getTime()]));
+      const order = sort === 'oldest' ? 1 : -1;
+      list.sort((a, b) => order * (dates.get(a) - dates.get(b)));
+    }
   }
   return list;
 }
@@ -3340,7 +3534,7 @@ function toggleItemSelection(item, index, shiftKey) {
   }
   lastClickedIndex = index;
   if (nextVal && $('statusBar').dataset.state === 'done') collapseDoneBanner();
-  renderVirtualWindow();
+  updateRenderedSelection();
   updateSelectionUI();
   scheduleSessionSave();
 }
@@ -3351,6 +3545,8 @@ function createRowElement(item, index) {
   const handleLower = (item.username || item.id || '').toLowerCase();
   const isProtected = isFollow && whitelist.has(handleLower);
   const selectable = isSelectable(item);
+  const avatarUrl = safeMediaUrl(item.avatarUrl);
+  const thumbUrl = safeMediaUrl(item.thumbUrl);
 
   const card = document.createElement('div');
   card.className = `row-card${isFollow ? ' account-row' : ''}${isMediaItem ? ' media-row' : ''}${item.selected && selectable ? ' selected' : ''}${isProtected ? ' protected' : ''}${!selectable && !isProtected ? ' unverified' : ''}`;
@@ -3387,10 +3583,12 @@ function createRowElement(item, index) {
   if (isFollow) {
     const av = document.createElement('div');
     av.className = 'row-avatar';
-    if (item.avatarUrl && !item.noAvatar) {
+    if (avatarUrl && !item.noAvatar) {
       const img = document.createElement('img');
       img.alt = '';
-      img.src = item.avatarUrl;
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.src = avatarUrl;
       img.addEventListener('error', () => { img.remove(); av.textContent = (item.displayName || item.username || '?').slice(0, 2); });
       av.appendChild(img);
     } else {
@@ -3400,12 +3598,12 @@ function createRowElement(item, index) {
   } else if (isMediaItem) {
     const thumb = document.createElement('div');
     thumb.className = 'row-thumb';
-    if (item.thumbUrl) {
+    if (thumbUrl) {
       const img = document.createElement('img');
       img.alt = '';
       img.loading = 'lazy';
       img.referrerPolicy = 'no-referrer';
-      img.src = item.thumbUrl;
+      img.src = thumbUrl;
       img.addEventListener('error', () => {
         img.remove();
         thumb.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-image"/></svg>';
@@ -3426,12 +3624,12 @@ function createRowElement(item, index) {
     const av = document.createElement('div');
     av.className = 'row-avatar post-avatar';
     const fallbackLetters = (item.author || activeAccount?.username || '?').slice(0, 2);
-    if (item.avatarUrl) {
+    if (avatarUrl) {
       const img = document.createElement('img');
       img.alt = '';
       img.loading = 'lazy';
       img.referrerPolicy = 'no-referrer';
-      img.src = item.avatarUrl;
+      img.src = avatarUrl;
       img.addEventListener('error', () => { img.remove(); av.textContent = fallbackLetters; });
       av.appendChild(img);
     } else {
@@ -3541,10 +3739,11 @@ function createRowElement(item, index) {
   // Separate hit targets (external link + whitelist shield on Following)
   const actions = document.createElement('div');
   actions.className = 'row-actions';
-  if (item.url) {
+  const itemUrl = safeXUrl(item.url);
+  if (itemUrl) {
     const link = document.createElement('a');
     link.className = 'row-hit';
-    link.href = item.url.startsWith('/') ? `https://x.com${item.url}` : item.url;
+    link.href = itemUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.title = 'Open on X';
@@ -3607,8 +3806,22 @@ function renderVirtualWindow(appendOnly = false) {
   win.replaceChildren(frag);
 }
 
+function updateRenderedSelection() {
+  const rows = $('virtualWindow').children;
+  for (let i = 0; i < rows.length; i++) {
+    const item = cachedFiltered[i];
+    const row = rows[i];
+    const selected = !!(item?.selected && isSelectable(item));
+    row.classList.toggle('selected', selected);
+    row.setAttribute('aria-selected', String(selected));
+    const checkbox = row.querySelector('.row-check');
+    if (checkbox) checkbox.checked = selected;
+  }
+}
+
 function refreshList() {
   cachedFiltered = computeFilteredAndSorted();
+  lastClickedIndex = null;
   renderedCount = Math.max(RENDER_BATCH, Math.min(renderedCount, cachedFiltered.length || RENDER_BATCH));
   renderVirtualWindow(false);
   updateSelectionUI();
@@ -3617,97 +3830,141 @@ function refreshList() {
 // === Scan Lifecycle ===
 
 async function startScan() {
-  showError('');
-  activeTab = await findActiveXTab();
-  if (cleanupRunning) {
-    showError('A cleanup job is currently running. Stop it before starting a scan.');
-    return;
-  }
-  if (activeScanType && activeScanType !== currentType) {
-    await stopActiveScan(`Stopped to scan ${scanName(currentType)} instead.`);
-  }
-  const detected = await detectAccount(activeTab);
-  renderAccount(detected, !!activeTab);
-  if (!activeTab || !activeAccount) {
-    showError(detected?._status === 'error'
-      ? 'Could not access the X tab. Reload x.com and try again.'
-      : 'Open x.com and sign in before scanning.');
-    return;
-  }
+  if (jobStarting) return;
+  const requestedType = currentType;
+  const requestedScope = requestedType === 'media' ? selectedMediaScope() : selectedReplyScope();
+  const requestedKeyword = $('prescanKeyword').value.trim();
+  const requestedDatePreset = preDatePreset;
+  jobStarting = true;
+  ++accountProbe;
+  try {
+    await navigator.locks.request('xbc:job-start', { ifAvailable: true }, async lock => {
+      if (!lock) {
+        showError('Another X Bulk Clean job is starting. Try again in a moment.');
+        return;
+      }
+      await pollInFlight;
+      if (await otherJobRunning()) {
+        showError('Another X Bulk Clean job is running in a different panel.');
+        return;
+      }
+      showError('');
+      activeTab = await findActiveXTab();
+      if (cleanupRunning) {
+        showError('A cleanup job is currently running. Stop it before starting a scan.');
+        return;
+      }
+      if (activeScanType === requestedType) return;
+      if (activeScanType && activeScanType !== requestedType) {
+        await stopActiveScan(`Stopped to scan ${scanName(requestedType)} instead.`);
+      }
+      const detected = await detectAccount(activeTab);
+      renderAccount(detected, !!activeTab);
+      if (!activeTab || !activeAccount) {
+        showError(detected?._status === 'error'
+          ? 'Could not access the X tab. Reload x.com and try again.'
+          : 'Open x.com and sign in before scanning.');
+        return;
+      }
 
-  const type = currentType;
-  const scope = type === 'media' ? selectedMediaScope() : selectedReplyScope();
-  const cache = currentCache(type);
-  cache.items = [];
-  const profileStats = activeAccount?.stats || {};
-  // Exact total for Following; approx upper bound for Posts + replies only; none for Tweets/Replies-only/Media/Reposts/Likes
-  cache.estimatedTotal =
-    type === 'unfollow' ? (profileStats.following ?? null)
-      : (type === 'replies' && scope === 'all') ? (profileStats.posts ?? null)
-        : null;
-  cache.scannedAt = Date.now();
-  cache.replyScope = type === 'replies' ? scope : cache.replyScope;
-  if (type === 'media') cache.mediaScope = scope;
-  cache.scanState = 'idle';
-
-  // Carry over pre-scan filters cleanly
-  resetFilters();
-  const preKw = $('prescanKeyword').value.trim();
-  if (preKw && !(type === 'media' && scope === 'photo')) $('resultSearch').value = preKw;
-  if (!isFollowingType(type) && !(type === 'media' && scope === 'photo') && preDatePreset !== 'all') {
-    applyDatePreset(preDatePreset);
-  }
-
-  await ensurePreviewPage(type, type === 'media' ? scope : null);
-  activeTab = await findActiveXTab();
-  const refreshed = await detectAccount(activeTab);
-  if (refreshed?.username) {
-    renderAccount(refreshed, true);
-    if (!cache.estimatedTotal) {
-      const s = refreshed.stats || {};
+      const type = requestedType;
+      const scope = requestedScope;
+      const cache = currentCache(type);
+      cache.items = [];
+      delete cache.restoredItemCount;
+      delete cache.restoredSelectedIds;
+      const profileStats = activeAccount?.stats || {};
+      // Exact total for Following; approx upper bound for Posts + replies only; none for Tweets/Replies-only/Media/Reposts/Likes
       cache.estimatedTotal =
-        type === 'unfollow' ? (s.following ?? null)
-          : (type === 'replies' && scope === 'all') ? (s.posts ?? null)
+        type === 'unfollow' ? (profileStats.following ?? null)
+          : (type === 'replies' && scope === 'all') ? (profileStats.posts ?? null)
             : null;
-    }
-  }
-  await injectPostTagger();
-  const res = await executeInTab(startPreviewScanner, [type, activeAccount, $('previewPerformance').checked, scope]);
-  if (!res?.ok) {
-    diag('scan_refused', { type, scope });
-    showError(res?.error || 'Could not start scan.');
-    return;
-  }
-  diag('scan_start', { type, scope });
+      cache.scannedAt = Date.now();
+      cache.replyScope = type === 'replies' ? scope : cache.replyScope;
+      if (type === 'media') cache.mediaScope = scope;
+      cache.scanState = 'idle';
 
-  activeScanType = type;
-  lastScannerType = type;
-  cache.stopReason = null;
-  // A paused scan of another type was replaced in the tab, so it can't resume any more.
-  for (const t of TYPES) if (t !== type && tabCache[t].scanState === 'paused') tabCache[t].scanState = 'stopped';
-  pollMisses = 0;
-  setAccountIssue('');
-  await chrome.storage.local.set({
-    activePreviewSession: { tabId: activeTab.id, type, replyScope: scope, account: activeAccount, startedAt: Date.now() }
-  });
+      // Carry over pre-scan filters cleanly
+      if (currentType === type) {
+        resetFilters();
+        if (requestedKeyword && !(type === 'media' && scope === 'photo')) $('resultSearch').value = requestedKeyword;
+        if (!isFollowingType(type) && !(type === 'media' && scope === 'photo') && requestedDatePreset !== 'all') {
+          applyDatePreset(requestedDatePreset);
+        }
+      }
 
-  const desc = scanProgressDescriptor(type, cache, 0);
-  updateStatusBarUI({
-    state: 'running',
-    progressMode: desc.hasDeterminate ? 'determinate' : 'shimmer',
-    percent: desc.pct,
-    eyebrow: `Scanning ${type === 'unfollow' ? 'following' : typeNoun(type, 2)}`,
-    countText: desc.countText,
-    note: 'Keep the X tab open to continue scanning.',
-    action: { text: 'Stop', variant: 'secondary' }
-  });
-  setView('scanning');
-  startPolling();
+      const expectedOwner = activeAccount.username.toLowerCase();
+      activeTab = await ensurePreviewPage(type, type === 'media' ? scope : null);
+      const refreshed = await detectAccount(activeTab);
+      if (!refreshed?.username || refreshed.username.toLowerCase() !== expectedOwner) {
+        showError('The active X account changed or could not be verified. Try again.');
+        return;
+      }
+      if (refreshed?.username) {
+        renderAccount(refreshed, true);
+        if (!cache.estimatedTotal) {
+          const s = refreshed.stats || {};
+          cache.estimatedTotal =
+            type === 'unfollow' ? (s.following ?? null)
+              : (type === 'replies' && scope === 'all') ? (s.posts ?? null)
+                : null;
+        }
+      }
+      await injectPostTagger();
+      const res = await executeInTab(startPreviewScanner, [type, activeAccount, $('previewPerformance').checked, scope]);
+      if (!res?.ok) {
+        diag('scan_refused', { type, scope });
+        showError(res?.error || 'Could not start scan.');
+        return;
+      }
+      diag('scan_start', { type, scope });
+
+      activeScanType = type;
+      lastScannerType = type;
+      previousScanTabId = activeTab.id;
+      cache.stopReason = null;
+      // A paused scan of another type was replaced in the tab, so it can't resume any more.
+      for (const t of TYPES) if (t !== type && tabCache[t].scanState === 'paused') tabCache[t].scanState = 'stopped';
+      pollMisses = 0;
+      setAccountIssue('');
+      await chrome.storage.local.set({
+        activePreviewSession: { tabId: activeTab.id, type, replyScope: scope, account: activeAccount, startedAt: Date.now() }
+      }).catch(() => {});
+
+      const desc = scanProgressDescriptor(type, cache, 0);
+      updateStatusBarUI({
+        state: 'running',
+        progressMode: desc.hasDeterminate ? 'determinate' : 'shimmer',
+        percent: desc.pct,
+        eyebrow: `Scanning ${type === 'unfollow' ? 'following' : typeNoun(type, 2)}`,
+        countText: desc.countText,
+        note: 'Keep the X tab open to continue scanning.',
+        action: { text: 'Stop', variant: 'secondary' }
+      });
+      if (currentType === type) setView('scanning');
+      else selectCategoryTab(currentType);
+      startPolling();
+    });
+  } catch (_) {
+    showError('Could not start the scan. Check that the X tab is open and try again.');
+  } finally {
+    jobStarting = false;
+  }
 }
 
 async function pollLoop() {
-  await pollJob();
-  await syncJobMark();
+  if (pollInFlight) return pollInFlight;
+  pollInFlight = (async () => {
+    try {
+      await pollJob();
+      await syncJobMark();
+    } catch (_) {
+      // A later poll can recover from transient storage or tab errors.
+    } finally {
+      pollInFlight = null;
+    }
+  })();
+  return pollInFlight;
 }
 
 // Was the job lost from its X tab, or did the tab just not answer this time?
@@ -3778,10 +4035,9 @@ async function pollJob() {
         ok: count, failed: (state.failedItems || []).length, sec: Math.round((state.activeMs || 0) / 1000),
         issue: state.issue, saveError: state.historySaveError
       });
-      const failedIds = new Set((state.failedItems || []).map(f => f.id));
       const cache = tabCache[state.type];
       if (cache && state.mode === 'selected') {
-        cache.items = cache.items.filter(item => !item.selected || failedIds.has(item.id));
+        cache.items = cache.items.filter(item => !cleanupJob?.succeeded.has(item.id));
         cache.items.forEach(i => { i.selected = false; });
       }
       lastDoneResult = {
@@ -3962,6 +4218,7 @@ async function resetCurrentScan() {
   if (!busyElsewhere) {
     clearInterval(pollTimer);
     pollTimer = null;
+    await pollInFlight;
     activeScanType = null;
     setAccountIssue('');
     await executeInTab(controlPreviewScanner, ['reset', currentType]);
@@ -3985,7 +4242,8 @@ async function stopActiveScan(reason) {
   const type = activeScanType;
   if (!type) return;
   await executeInTab(controlPreviewScanner, ['stop', type]);
-  await pollJob(); // collects the last items and marks the scan stopped
+  await pollInFlight;
+  await pollLoop(); // collects the last items and marks the scan stopped
   if (activeScanType === type) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -4110,8 +4368,26 @@ function renderDoneView() {
 
 // === CSV Export Helpers ===
 
+function safeXUrl(value) {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    const url = new URL(value, 'https://x.com');
+    return url.protocol === 'https:' && ['x.com', 'twitter.com'].includes(url.hostname) && !url.username && !url.password ? url.href : '';
+  } catch (_) { return ''; }
+}
+
+function safeMediaUrl(value) {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && ['pbs.twimg.com', 'abs.twimg.com', 'video.twimg.com', 'x.com', 'twitter.com'].includes(url.hostname) && !url.username && !url.password ? url.href : '';
+  } catch (_) { return ''; }
+}
+
 function csvEscape(value) {
-  const text = value == null ? '' : String(value);
+  let text = value == null ? '' : String(value);
+  // Spreadsheet apps treat formula-like CSV cells as executable expressions.
+  if (typeof value === 'string' && /^(?:[\t\r\n]|\s*[=+\-@])/.test(text)) text = `'${text}`;
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
@@ -4186,8 +4462,12 @@ function syncSpeedHint() {
 }
 
 function openConfirmSheet(mode) {
-  sheetMode = mode;
+  if (jobStarting || cleanupRunning || !activeAccount?.username) return;
   const type = mode === 'retry' && lastDoneResult ? lastDoneResult.type : currentType;
+  sheetContext = {
+    mode, type, owner: activeAccount.username.toLowerCase(),
+    scope: type === 'media' ? (mode === 'bulkAll' ? selectedMediaScope() : currentCache('media').mediaScope) : currentCache(type).replyScope
+  };
   const perm = isPermanentType(type);
   $('deleteConfirmInput').value = '';
   $('sheetBackupCheck').checked = defaultAutoCsv;
@@ -4218,6 +4498,7 @@ function openConfirmSheet(mode) {
     ? (lastDoneResult?.failedItems || [])
     : currentCache(type).items.filter(i => i.selected && isSelectable(i));
   if (!targetItems.length) return;
+  sheetContext.items = targetItems.slice();
 
   const selectableCount = currentCache(type).items.filter(isSelectable).length;
   requireTypedDelete = perm && (targetItems.length >= 25 || (targetItems.length === selectableCount && selectableCount >= 10));
@@ -4237,78 +4518,101 @@ function openConfirmSheet(mode) {
 }
 
 async function startConfirmedCleanup() {
-  if (requireTypedDelete && ($('deleteConfirmInput').value || '').trim() !== 'DELETE') return;
-  const speed = selectedSpeed();
-  const downloadFirst = $('sheetBackupCheck').checked;
-  const type = sheetMode === 'retry' && lastDoneResult ? lastDoneResult.type : currentType;
-  const targetItems = sheetMode === 'bulkAll'
-    ? []
-    : sheetMode === 'retry'
-      ? (lastDoneResult?.failedItems || [])
-      : currentCache(type).items.filter(i => i.selected && isSelectable(i));
+  if (jobStarting || !sheetContext || !$('confirmSheet').open) return;
+  const confirmed = sheetContext;
+  jobStarting = true;
+  ++accountProbe;
+  try {
+    await navigator.locks.request('xbc:job-start', { ifAvailable: true }, async lock => {
+      if (!lock) {
+        showError('Another X Bulk Clean job is starting. Try again in a moment.');
+        return;
+      }
+      await pollInFlight;
+      if (await otherJobRunning()) {
+        showError('Another X Bulk Clean job is running in a different panel.');
+        return;
+      }
+      if (requireTypedDelete && ($('deleteConfirmInput').value || '').trim() !== 'DELETE') return;
+      if (cleanupRunning || !activeAccount?.username || cacheOwner !== activeAccount.username.toLowerCase()) return;
+      const expectedOwner = confirmed.owner;
+      if (expectedOwner !== cacheOwner) return;
+      const speed = selectedSpeed();
+      const downloadFirst = $('sheetBackupCheck').checked;
+      const { mode, type } = confirmed;
+      const targetItems = confirmed.items || [];
 
-  $('confirmSheet').close('confirm');
-  showError('');
+      $('confirmSheet').close('confirm');
+      showError('');
 
-  if (sheetMode !== 'bulkAll' && !targetItems.length) return;
-  if (sheetMode !== 'bulkAll' && downloadFirst) {
-    downloadItemsCsv(targetItems, type, 'backup');
+      if (mode !== 'bulkAll' && !targetItems.length) return;
+      if (mode !== 'bulkAll' && downloadFirst) {
+        downloadItemsCsv(targetItems, type, 'backup');
+      }
+
+      activeTab = await findActiveXTab();
+      const currentAccount = await detectAccount(activeTab);
+      if (!currentAccount?.username || currentAccount.username.toLowerCase() !== expectedOwner) {
+        showError(currentAccount?._status === 'error'
+          ? 'Could not access the X tab. Reload x.com and try again.'
+          : 'The active X account changed. Switch back to the original account first.');
+        return;
+      }
+
+      if (activeScanType) await stopActiveScan('Stopped so the cleanup could run.');
+      await chrome.storage.local.remove(['activePreviewSession']);
+      const activeScope = confirmed.scope || (type === 'media' ? 'photo' : 'fast');
+      activeTab = await ensurePreviewPage(type, type === 'media' ? activeScope : null);
+      const verifiedAccount = await detectAccount(activeTab);
+      if (!verifiedAccount?.username || verifiedAccount.username.toLowerCase() !== expectedOwner) {
+        showError('The active X account changed or could not be verified. Try again.');
+        return;
+      }
+
+      const action =
+        type === 'replies' ? 'deleteReplies'
+          : type === 'media' ? 'deleteMedia'
+            : type === 'likes' ? 'unlike'
+              : type === 'bookmarks' ? 'unbookmark'
+                : type === 'reposts' ? 'unrepost'
+                  : type === 'unfollow' ? 'bulkUnfollow'
+                    : 'delete';
+      await chrome.storage.local.set({ activeAction: action, activeTabId: activeTab.id, startTime: Date.now() });
+
+      const res = await executeInTab(runCleanupWorker, [
+        mode === 'bulkAll' ? 'all' : 'selected',
+        type,
+        targetItems,
+        activeAccount,
+        $('previewPerformance').checked,
+        activeScope,
+        speed,
+        Array.from(whitelist)
+      ]);
+
+      const jobMode = mode === 'bulkAll' ? 'all' : 'selected';
+      if (!res?.ok) {
+        await chrome.storage.local.remove(['activeAction', 'activeTabId', 'startTime']);
+        diag('cleanup_refused', { type, mode: jobMode, items: targetItems.length });
+        showError(res?.error || 'Could not start cleanup.');
+        return;
+      }
+      diag('cleanup_start', { type, mode: jobMode, retry: mode === 'retry' || undefined, items: targetItems.length, speed });
+
+      cleanupRunning = true;
+      lastScannerType = null;
+      cleanupPaused = false;
+      cleanupType = type;
+      cleanupJob = { type, mode: jobMode, items: jobMode === 'selected' ? targetItems : [], succeeded: new Set() };
+      pollMisses = 0;
+      setView('deleting');
+      startPolling();
+    });
+  } catch (_) {
+    showError('Could not start the cleanup. Check that the X tab is open and try again.');
+  } finally {
+    jobStarting = false;
   }
-
-  activeTab = await findActiveXTab();
-  const currentAccount = await detectAccount(activeTab);
-  if (!currentAccount?.username || currentAccount.username.toLowerCase() !== activeAccount?.username?.toLowerCase()) {
-    showError(currentAccount?._status === 'error'
-      ? 'Could not access the X tab. Reload x.com and try again.'
-      : 'The active X account changed. Switch back to the original account first.');
-    return;
-  }
-
-  if (activeScanType) await stopActiveScan('Stopped so the cleanup could run.');
-  await chrome.storage.local.remove(['activePreviewSession']);
-  const activeScope = type === 'media'
-    ? (sheetMode === 'bulkAll' ? selectedMediaScope() : (currentCache('media')?.mediaScope || selectedMediaScope()))
-    : (currentCache(type).replyScope || selectedReplyScope());
-  await ensurePreviewPage(type, type === 'media' ? activeScope : null);
-  activeTab = await findActiveXTab();
-
-  const action =
-    type === 'replies' ? 'deleteReplies'
-      : type === 'media' ? 'deleteMedia'
-        : type === 'likes' ? 'unlike'
-          : type === 'bookmarks' ? 'unbookmark'
-            : type === 'reposts' ? 'unrepost'
-              : type === 'unfollow' ? 'bulkUnfollow'
-                : 'delete';
-  await chrome.storage.local.set({ activeAction: action, activeTabId: activeTab.id, startTime: Date.now() });
-
-  const res = await executeInTab(runCleanupWorker, [
-    sheetMode === 'bulkAll' ? 'all' : 'selected',
-    type,
-    targetItems,
-    activeAccount,
-    $('previewPerformance').checked,
-    activeScope,
-    speed,
-    Array.from(whitelist)
-  ]);
-
-  const jobMode = sheetMode === 'bulkAll' ? 'all' : 'selected';
-  if (!res?.ok) {
-    await chrome.storage.local.remove(['activeAction', 'activeTabId', 'startTime']);
-    diag('cleanup_refused', { type, mode: jobMode, items: targetItems.length });
-    showError(res?.error || 'Could not start cleanup.');
-    return;
-  }
-  diag('cleanup_start', { type, mode: jobMode, retry: sheetMode === 'retry' || undefined, items: targetItems.length, speed });
-
-  cleanupRunning = true;
-  cleanupPaused = false;
-  cleanupType = type;
-  cleanupJob = { type, mode: jobMode, items: jobMode === 'selected' ? targetItems : [], succeeded: new Set() };
-  pollMisses = 0;
-  setView('deleting');
-  startPolling();
 }
 
 // === CWS Review Banner ===
@@ -4365,11 +4669,15 @@ function syncThemeUI(mode = currentStoredTheme()) {
 // === Bootstrap ===
 
 async function syncAccountStatus(fromRetry = false) {
-  if (cleanupRunning || activeScanType) return;
+  if (cleanupRunning || activeScanType || jobStarting) return;
+  const probe = ++accountProbe;
   if (!fromRetry) clearAccountRetry();
-  activeTab = await findActiveXTab();
-  const account = activeTab ? await detectAccount(activeTab) : null;
-  renderAccount(account, !!activeTab);
+  const tab = await findActiveXTab();
+  const account = tab ? await detectAccount(tab) : null;
+  if (probe !== accountProbe || cleanupRunning || activeScanType || jobStarting) return;
+  activeTab = tab;
+  if (lastScannerType && activeTab?.id !== previousScanTabId) lastScannerType = null;
+  renderAccount(account, !!tab);
 }
 
 async function initialize() {
@@ -4395,7 +4703,7 @@ async function initialize() {
   const defSpeedRadio = document.querySelector(`input[name="defaultSpeed"][value="${defaultCleanupSpeed}"]`);
   if (defSpeedRadio) defSpeedRadio.checked = true;
 
-  const currentVer = chrome.runtime.getManifest?.().version || '1.8.1';
+  const currentVer = chrome.runtime.getManifest?.().version || '1.8.2';
   const hasNewSettings = settings.lastSeenSettingsVersion !== currentVer;
   const hasNewChangelog = settings.lastSeenChangelogVersion !== currentVer;
   $('settingsNewDot').hidden = !hasNewSettings;
@@ -4403,14 +4711,14 @@ async function initialize() {
   await renderReviewBanner();
 
   if (settings.activeAction && activeTab) {
-    const cleanup = await executeInTab(readCleanupState);
-    if (cleanup?.running || (!cleanup?.historyPersisted && cleanup?.issue)) {
+    const cleanup = await executeInTab(readCleanupState, [0, true]);
+    if (cleanup && activeAccount?.username && (!cleanup.account || cleanup.account.username?.toLowerCase() === cacheOwner)) {
       cleanupRunning = true;
       cleanupType = cleanup.type || currentType;
       cleanupJob = {
         type: cleanupType,
         mode: cleanup.mode || 'all',
-        items: cleanup.mode === 'selected' ? currentCache(cleanupType).items.filter(i => i.selected) : [],
+        items: cleanup.mode === 'selected' ? (cleanup.targetItems?.length ? cleanup.targetItems : currentCache(cleanupType).items.filter(i => i.selected)) : [],
         succeeded: new Set()
       };
       selectCategoryTab(cleanupType);
@@ -4423,10 +4731,16 @@ async function initialize() {
 
   if (activeTab) {
     const state = await executeInTab(readPreviewState, [0]);
-    if (state) {
+    if (state?.account?.username?.toLowerCase() === cacheOwner && activeAccount?.username) {
       const c = tabCache[state.type] || tabCache.tweets;
       lastScannerType = state.type;
+      previousScanTabId = activeTab.id;
+      const selectedIds = new Set(c.items.filter(item => item.selected).map(item => item.id).concat(c.restoredSelectedIds || []));
       c.items = state.newItems || [];
+      for (const item of c.items) item.selected = selectedIds.has(item.id);
+      if (c.restoredItemCount != null) c.stopReason = null;
+      delete c.restoredItemCount;
+      delete c.restoredSelectedIds;
       c.estimatedTotal = state.estimatedTotal ?? c.estimatedTotal;
       c.scannedAt = Date.now();
       if (state.type === 'media') c.mediaScope = state.replyScope === 'video' ? 'video' : 'photo';
@@ -4488,7 +4802,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('reviewBanner').hidden = true;
   });
   $('settingsChangelogLink').addEventListener('click', () => {
-    const ver = chrome.runtime.getManifest?.().version || '1.8.1';
+    const ver = chrome.runtime.getManifest?.().version || '1.8.2';
     chrome.storage.local.set({ lastSeenChangelogVersion: ver, lastSeenSettingsVersion: ver });
     $('changelogNewPill').hidden = true;
     $('settingsNewDot').hidden = true;
@@ -4584,25 +4898,47 @@ document.addEventListener('DOMContentLoaded', () => {
   $('clearDataDialog').addEventListener('close', () => { $('clearDataDialog').returnValue = ''; });
   $('clearDataConfirm').addEventListener('click', async () => {
     $('clearDataDialog').close('confirm');
-    const stored = await chrome.storage.local.get(['jobHistory']);
-    const hist = Array.isArray(stored.jobHistory) ? stored.jobHistory : [];
-    const jobKeys = hist.map(j => `job_${j.id}`);
-    if (jobKeys.length) await chrome.storage.local.remove(jobKeys);
-    await chrome.storage.local.set({ jobHistory: [], unfollowWhitelist: [] });
-    await chrome.storage.local.remove([DIAG_KEY, DIAG_SALT_KEY]);
-    diagSalt = '';
-    whitelist.clear();
-    renderWhitelistTags();
-    for (const t of TYPES) {
-      tabCache[t].items = [];
-      tabCache[t].scannedAt = null;
-      tabCache[t].estimatedTotal = null;
-      tabCache[t].scanState = 'idle';
+    if (cleanupRunning || activeScanType || jobStarting) {
+      showError('Stop the active job before clearing local data.');
+      return;
     }
-    lastDoneResult = null;
-    try { await chrome.storage.session.remove([SESSION_KEY]); } catch (_) {}
-    updateTabBadges();
-    await renderReviewBanner();
+    jobStarting = true;
+    ++accountProbe;
+    try {
+      await navigator.locks.request('xbc:job-start', { ifAvailable: true }, async lock => {
+        if (!lock || await otherJobRunning()) {
+          showError('Stop the active job before clearing local data.');
+          return;
+        }
+        clearTimeout(saveSessionTimer);
+        await sessionSaveChain;
+        await diagWrite;
+        await executeInTab(controlPreviewScanner, ['reset']);
+        lastScannerType = null;
+        const stored = await chrome.storage.local.get(['jobHistory']);
+        const hist = Array.isArray(stored.jobHistory) ? stored.jobHistory : [];
+        const jobKeys = hist.map(j => `job_${j.id}`);
+        if (jobKeys.length) await chrome.storage.local.remove(jobKeys);
+        await chrome.storage.local.set({ jobHistory: [], unfollowWhitelist: [] });
+        await chrome.storage.local.remove([DIAG_KEY, DIAG_SALT_KEY, 'activePreviewSession']);
+        diagSalt = '';
+        lastDiagDetect = '';
+        whitelist.clear();
+        renderWhitelistTags();
+        tabCache = emptyTabCache();
+        profileMetaCache = {};
+        lastDoneResult = null;
+        cachedFiltered = [];
+        setView('idle');
+        await chrome.storage.session.remove([SESSION_KEY]);
+        updateTabBadges();
+        await renderReviewBanner();
+      });
+    } catch (_) {
+      showError('Could not clear local data. Try again.');
+    } finally {
+      jobStarting = false;
+    }
   });
 
   // Status bar actions
@@ -4614,21 +4950,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const checked = $('selectAllCheckbox').checked;
     cachedFiltered.forEach(item => { if (isSelectable(item)) item.selected = checked; });
     if (checked && $('statusBar').dataset.state === 'done') collapseDoneBanner();
-    renderVirtualWindow();
+    updateRenderedSelection();
     updateSelectionUI();
     scheduleSessionSave();
   });
   $('menuInvert').addEventListener('click', () => {
     cachedFiltered.forEach(item => { if (isSelectable(item)) item.selected = !item.selected; });
     $('selectionMenu').hidePopover();
-    renderVirtualWindow();
+    updateRenderedSelection();
     updateSelectionUI();
     scheduleSessionSave();
   });
   $('menuClear').addEventListener('click', () => {
     currentCache().items.forEach(item => { item.selected = false; });
     $('selectionMenu').hidePopover();
-    renderVirtualWindow();
+    updateRenderedSelection();
     updateSelectionUI();
     scheduleSessionSave();
   });
@@ -4711,7 +5047,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const selectable = cachedFiltered.filter(isSelectable);
       const allChecked = selectable.length > 0 && selectable.every(i => i.selected);
       selectable.forEach(i => { i.selected = !allChecked; });
-      renderVirtualWindow();
+      updateRenderedSelection();
       updateSelectionUI();
       scheduleSessionSave();
     }
@@ -4726,6 +5062,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('sheetCancel').addEventListener('click', () => $('confirmSheet').close('cancel'));
   $('sheetConfirm').addEventListener('click', startConfirmedCleanup);
   $('confirmSheet').addEventListener('close', () => {
+    sheetContext = null;
     $('confirmSheet').returnValue = '';
     $('deleteConfirmInput').value = '';
   });
@@ -4746,8 +5083,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (changes.jobHistory || changes.reviewPromptStatus) renderReviewBanner();
   });
   chrome.tabs.onActivated.addListener(() => syncAccountStatus(false));
-  chrome.tabs.onUpdated.addListener((tabId, info) => {
-    if (info.status === 'complete' || info.url) syncAccountStatus(false);
+  chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+    if ((info.status === 'complete' || info.url) && (tabId === activeTab?.id || X_URL.test(tab.url || ''))) syncAccountStatus(false);
   });
   window.addEventListener('focus', () => syncAccountStatus(false));
   document.addEventListener('visibilitychange', () => {

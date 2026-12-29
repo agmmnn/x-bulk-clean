@@ -24,9 +24,11 @@ const svg = (id) => {
   return icon;
 };
 
+const dateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 function formatDate(timestamp) {
   if (!timestamp) return 'Unknown date';
-  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(timestamp));
+  const date = new Date(timestamp);
+  return Number.isNaN(date.getTime()) ? 'Unknown date' : dateFormatter.format(date);
 }
 
 function formatDuration(durationMs) {
@@ -36,8 +38,17 @@ function formatDuration(durationMs) {
 }
 
 function csvEscape(value) {
-  const text = value == null ? '' : String(value);
+  let text = value == null ? '' : String(value);
+  if (typeof value === 'string' && /^(?:[\t\r\n]|\s*[=+\-@])/.test(text)) text = `'${text}`;
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function safeXUrl(value) {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    const url = new URL(value, 'https://x.com');
+    return url.protocol === 'https:' && ['x.com', 'twitter.com'].includes(url.hostname) && !url.username && !url.password ? url.href : '';
+  } catch (_) { return ''; }
 }
 
 function flattenBackup(backup = {}) {
@@ -131,9 +142,10 @@ function createRecordRow(record) {
   const content = document.createElement('span');
   content.className = 'record-content';
   const contentText = record.content || record.displayName || record.person || '—';
-  if (record.url) {
+  const recordUrl = safeXUrl(record.url);
+  if (recordUrl) {
     const link = document.createElement('a');
-    link.href = record.url.startsWith('/') ? `https://x.com${record.url}` : record.url;
+    link.href = recordUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.textContent = contentText;
@@ -267,7 +279,9 @@ function renderHistory() {
       job.account?.username, job.account?.displayName].filter(Boolean).join(' ').toLowerCase();
     return !query || haystack.includes(query);
   });
-  $('historyList').replaceChildren(...filtered.map(createJobCard));
+  const fragment = document.createDocumentFragment();
+  for (const job of filtered) fragment.appendChild(createJobCard(job));
+  $('historyList').replaceChildren(fragment);
   $('emptyState').hidden = history.length !== 0;
   $('historyList').hidden = history.length === 0;
   $('clearAll').disabled = history.length === 0;
@@ -295,18 +309,43 @@ function openDeleteDialog(jobId) {
 
 async function confirmDelete() {
   if (!pendingDelete) return;
-  if (pendingDelete === 'all') {
-    const keys = history.map(job => `job_${job.id}`);
+  const requested = pendingDelete;
+  await navigator.locks.request('xbc:job-start', { ifAvailable: true }, async lock => {
+    if (!lock) {
+      $('dialogText').textContent = 'Wait until the current cleanup has finished, then try again.';
+      return;
+    }
+    const stored = await chrome.storage.local.get(['jobHistory', 'activeTabId']);
+    let running = false;
+    if (stored.activeTabId != null) {
+      try {
+        const tab = await chrome.tabs.get(stored.activeTabId);
+        if (/^https:\/\/(x\.com|twitter\.com)\//.test(tab.url || '')) {
+          if (tab.status === 'loading') running = true;
+          else {
+            const result = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+              const job = window.__xCleaner;
+              return !!(job?.interval || job?.busy || (job?.historySaved && !job.historyPersisted && !job.historySaveError));
+            } });
+            running = !!result?.[0]?.result;
+          }
+        }
+      } catch (_) {
+        running = !!(await chrome.tabs.get(stored.activeTabId).catch(() => null));
+      }
+    }
+    if (running) {
+      $('dialogText').textContent = 'Wait until the current cleanup has finished, then try again.';
+      return;
+    }
+    const latest = Array.isArray(stored.jobHistory) ? stored.jobHistory : [];
+    const keys = requested === 'all' ? latest.map(job => `job_${job.id}`) : [`job_${requested}`];
     if (keys.length) await chrome.storage.local.remove(keys);
-    await chrome.storage.local.set({ jobHistory: [] });
-  } else {
-    const id = pendingDelete;
-    await chrome.storage.local.remove([`job_${id}`]);
-    await chrome.storage.local.set({ jobHistory: history.filter(job => job.id !== id) });
-  }
-  pendingDelete = null;
-  $('deleteDialog').close();
-  await loadHistory();
+    await chrome.storage.local.set({ jobHistory: requested === 'all' ? [] : latest.filter(job => job.id !== requested) });
+    pendingDelete = null;
+    $('deleteDialog').close();
+    await loadHistory();
+  });
 }
 
 document.addEventListener('DOMContentLoaded', async () => {

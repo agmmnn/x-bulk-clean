@@ -1,5 +1,19 @@
 # Changelog 📋
 
+## [1.8.2] - 2026-12-30 ✨
+
+### Fixed 🐛
+
+- 🧊 Fixed an infinite tab-title loop that could freeze or crash X tabs during active jobs ([#5](https://github.com/agmmnn/x-bulk-clean/issues/5)). The tab title now updates only on job state transitions while keeping the leave/reload warning.
+- ⏱️ Fixed slow or backgrounded X timelines finishing scans early with 0 results, and reported incomplete Following scans when X exposes fewer accounts than your profile count.
+- 🛑 Fixed Stopping a cleanup mid-request from dropping the in-flight item from History, and prevented concurrent panel polls or multiple Side Panel windows from racing or starting overlapping jobs.
+- 🔐 Strengthened account isolation across tab/account switches, restricted exported links and preview images to trusted X HTTPS origins, and escaped spreadsheet formulas in CSV backups.
+- 🗂️ Preserved selected IDs across Side Panel close/reopen and marked truncated large session caches as partial instead of complete.
+
+### Improved ⚡
+
+- 🚀 Replaced O(n²) selected-item queue traversal with O(n) iteration, pre-parsed dates during sorting, switched selection toggles to in-place DOM updates, and sent indexed success deltas during polling — making 10k–100k item lists significantly faster and smoother.
+
 ## [1.8.1] - 2026-12-20 ✨
 
 ### Added 🚀
